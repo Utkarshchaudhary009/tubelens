@@ -602,7 +602,6 @@ jobs:
 
             # Keep the latest successfully minted value available to the
             # final state snapshot; never echo the credential to the log.
-            echo "T3_LATEST_PAIRING=$public" >> "$GITHUB_ENV"
             {
               printf 'Connection string: http://127.0.0.1:3773\n'
               printf 'Pairing URL: %s\n' "$public"
@@ -629,6 +628,7 @@ jobs:
             case "$http_code" in
               2??)
                 date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
+                echo "T3_LATEST_PAIRING=$public" >> "$GITHUB_ENV"
                 echo "Pairing URL refreshed and published (HTTP $http_code)."
                 ;;
               *)
