@@ -159,5 +159,5 @@ jobs:
           if [ -s /tmp/docs-result.md ]; then
             gh pr comment "${{ steps.pr.outputs.number }}" --body-file /tmp/docs-result.md
           else
-            gh pr comment "${{ github.event.pull_request.number }}" --body "Docs agent did not produce a report. Check the workflow logs."
+            gh pr comment "${{ steps.pr.outputs.number }}" --body "Docs agent did not produce a report. Check the workflow logs."
           fi
