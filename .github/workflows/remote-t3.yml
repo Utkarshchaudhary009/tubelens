@@ -564,38 +564,106 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Keep alive ~276 min (plain sleep; single pairing mint)
+      - name: Keep alive and refresh pairing URL every 4 minutes
         if: steps.tunnel.outputs.host != ''
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: |
+          set -uo pipefail
           TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
-          echo "T3 session live; plain sleep keepalive for ~276 min (pairing was minted once at publish time; already-paired devices stay connected)."
+
+          # T3 pairing URLs expire after about five minutes. The previous
+          # single-mint implementation left /dev/t3 pointing at an expired
+          # token for almost the entire 4h36m session. Mint and publish a
+          # fresh URL every four minutes so the public handoff stays usable.
+          refresh_pairing() {
+            local fresh local_token public payload http_code
+            fresh="$(timeout 45 t3 pair --ttl 5h 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+            if [ -z "$fresh" ]; then
+              fresh="$(timeout 45 t3 pair 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+            fi
+            if [ -z "$fresh" ]; then
+              echo "Pairing refresh could not mint a new token; keeping the current slot (will retry next interval)."
+              return 0
+            fi
+
+            echo "::add-mask::$fresh"
+            local_token="$(printf '%s' "$fresh" | sed -n 's/.*#token=//p')"
+            [ -z "$local_token" ] || echo "::add-mask::$local_token"
+            public="$(printf '%s' "$fresh" | sed -E "s|http://[^[:space:]/]*:3773|$TUNNEL_HOST|")"
+            case "$public" in
+              https://*.trycloudflare.com/pair\#token=?*) ;;
+              *)
+                echo "Pairing refresh returned an unexpected URL shape; skipping publish."
+                return 0
+                ;;
+            esac
+            echo "::add-mask::$public"
+
+            # Keep the latest successfully minted value available to the
+            # final state snapshot; never echo the credential to the log.
+            echo "T3_LATEST_PAIRING=$public" >> "$GITHUB_ENV"
+            {
+              printf 'Connection string: http://127.0.0.1:3773\n'
+              printf 'Pairing URL: %s\n' "$public"
+              printf 'PUBLIC_TUNNEL=%s\n' "$TUNNEL_HOST"
+              printf 'PUBLIC_PAIRING=%s\n' "$public"
+            } > "$GITHUB_WORKSPACE/t3-url.txt"
+
+            if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+              echo "TUNNEL_UPDATE_TOKEN missing; refreshed URL is local to this run, but /dev/t3 cannot be updated."
+              return 0
+            fi
+
+            payload="$(mktemp)"
+            python3 - "$public" "${{ github.run_id }}" > "$payload" <<'PY'
+          import json, sys
+          print(json.dumps({"name": "t3", "url": sys.argv[1], "runId": sys.argv[2]}))
+          PY
+            http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
+              "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+              -H "Content-Type: application/json" \
+              --data-binary "@$payload" 2>/dev/null || true)"
+            rm -f "$payload"
+            case "$http_code" in
+              2??)
+                date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
+                echo "Pairing URL refreshed and published (HTTP $http_code)."
+                ;;
+              *)
+                echo "Pairing URL minted, but publish failed (HTTP ${http_code:-000}); retrying next interval."
+                ;;
+            esac
+          }
+
+          echo "T3 session live; refreshing the short-lived pairing token every four minutes."
           DEAD_COUNT=0
           for i in $(seq 1 69); do
             sleep 240
             T3_ALIVE=0
-            TUN_ALIVE=0
             if curl -s -o /dev/null --max-time 10 http://127.0.0.1:3773/ 2>/dev/null; then T3_ALIVE=1; fi
-            # curl exits 0 for HTTP error pages: a dead `t3 serve` behind a
-            # live cloudflared (502) must not count as alive, or DEAD_COUNT
-            # never trips and the loop burns the full ~276 min. Treat
-            # 2xx/3xx/4xx as live; 5xx/000 (transport failure) as down.
             TUN_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$TUNNEL_HOST/" 2>/dev/null || true)"
+            TUN_ALIVE=0
             case "$TUN_CODE" in
               2??|3??|4??) TUN_ALIVE=1 ;;
             esac
             echo "[$i/69] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE"
+            if [ "$T3_ALIVE" = 1 ]; then
+              refresh_pairing
+            fi
             if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
               DEAD_COUNT=0
             else
               DEAD_COUNT=$((DEAD_COUNT + 1))
               echo "[$i/69] keepalive: both endpoints down ($DEAD_COUNT/3)."
               if [ "$DEAD_COUNT" -ge 3 ]; then
-                echo "Session looks dead (~12 min with nothing reachable); ending keepalive early (save+chain still run)."
+                echo "Session looks dead (~12 min with nothing reachable); ending keepalive early (save still runs)."
                 break
               fi
             fi
           done
-          echo "Keep-alive window done; proceeding to save+chain."
+          echo "Keep-alive window done; proceeding to save."
 
       - name: Save work.patch + state.json
         if: always()
@@ -619,7 +687,10 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/caches" 2>/dev/null || true
           cp ~/.t3/caches/opencode.json "$GITHUB_WORKSPACE/caches/opencode.json" 2>/dev/null || true
           TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
-          PAIRING_PUBLIC="${{ steps.tunnel.outputs.pairing }}"
+          PAIRING_PUBLIC="${T3_LATEST_PAIRING:-}"
+          if [ -z "$PAIRING_PUBLIC" ]; then
+            PAIRING_PUBLIC="${{ steps.tunnel.outputs.pairing }}"
+          fi
           GITHUB_RUN_NUMBER="${{ github.run_number }}" TUNNEL_HOST="$TUNNEL_HOST" PAIRING_PUBLIC="$PAIRING_PUBLIC" ENVIRONMENT_ID="$ENVIRONMENT_ID" python3 - <<'EOF'
           import json, os, re
           # Drop any key whose name looks credential-ish (settings.json holds
