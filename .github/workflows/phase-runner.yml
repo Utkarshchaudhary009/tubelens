@@ -1,11 +1,14 @@
 name: phase-runner
 
-on: {}
-
-# WORKFLOW TRIGGERS DISABLED: on:
-#   workflow_dispatch:
-#   schedule:
-#     - cron: "17 */3 * * *"
+# Manual-only: the write-capable phase runner must never advance unattended.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Confirm advancing one phase on main"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -20,7 +23,7 @@ concurrency:
 jobs:
   advance-phase:
     # The runner has write credentials; only the trusted default branch may execute it.
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.confirm == true
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
