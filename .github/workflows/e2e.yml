@@ -83,7 +83,7 @@ jobs:
           for attempt in 1 2 3; do
             echo "Starting E2E agent (attempt $attempt/3)..."
             set +e
-            opencode run --model opencode/muse-spark-1.3-contributor-free "Read AGENTS.md and perform the E2E review for the current branch push. Inspect the diff against its base branch, start the application yourself, start any supporting services you need, test the APIs and user flows relevant to the changes, investigate failures, and return the final E2E report." 2>&1 | tee /tmp/e2e-result.md
+            opencode run --model opencode/deepseek-v4.1-flash-free "Read AGENTS.md and perform the E2E review for the current branch push. Inspect the diff against its base branch, start the application yourself, start any supporting services you need, test the APIs and user flows relevant to the changes, investigate failures, and return the final E2E report." 2>&1 | tee /tmp/e2e-result.md
             status=${PIPESTATUS[0]}
             set -e
 
