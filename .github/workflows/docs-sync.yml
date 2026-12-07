@@ -121,7 +121,7 @@ jobs:
         run: |
           export PATH="$HOME/.opencode/bin:$PATH"
           set -o pipefail
-          opencode run --model opencode/muse-spark-1.3-contributor-free "Read AGENTS.md and perform the documentation review for this merged PR. Inspect /tmp/merge.diff and the repository, update only docs/** when documentation needs to change, then return the final docs-sync report." \
+          opencode run --model opencode/deepseek-v4.1-flash-free "Read AGENTS.md and perform the documentation review for this merged PR. Inspect /tmp/merge.diff and the repository, update only docs/** when documentation needs to change, then return the final docs-sync report." \
             | tee /tmp/docs-result.md
 
       - name: Restore AGENTS.md
