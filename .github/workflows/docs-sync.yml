@@ -1,11 +1,13 @@
 name: docs-sync
 
-on: {}
-
-# WORKFLOW TRIGGERS DISABLED: on:
-#   pull_request:
-#     types: [closed]
-#     branches: [main]
+# Manual-only: select a merged PR to review; do not run a write-capable docs agent on every merge.
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Number of the merged PR targeting main"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -17,13 +19,33 @@ concurrency:
 
 jobs:
   docs-sync:
-    if: github.event.pull_request.merged == true
+    if: github.ref == 'refs/heads/main' && inputs.pr_number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Validate merged PR and capture its diff
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          PR_INFO="$(gh pr view "$PR_NUMBER" --json number,state,mergedAt,baseRefName)"
+          STATE="$(jq -r '.state' <<<"$PR_INFO")"
+          MERGED_AT="$(jq -r '.mergedAt // empty' <<<"$PR_INFO")"
+          BASE_BRANCH="$(jq -r '.baseRefName' <<<"$PR_INFO")"
+          if [ "$STATE" != "MERGED" ] || [ -z "$MERGED_AT" ] || [ "$BASE_BRANCH" != "main" ]; then
+            echo "PR #$PR_NUMBER must already be merged into main."
+            exit 1
+          fi
+          gh pr diff "$PR_NUMBER" > /tmp/merge.diff
+          gh pr view "$PR_NUMBER" --json files --jq '.files[].path' > /tmp/merge.files
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Validated merged PR #$PR_NUMBER."
 
       - name: Ensure latest t3 CLI
         run: |
@@ -32,21 +54,20 @@ jobs:
 
       - name: Skip check ([skip docs-sync] opt-out)
         id: skip
+        env:
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
-          if git log -1 --pretty=%B | grep -qF "[skip docs-sync]"; then
+          PR_TEXT="$(gh pr view "$PR_NUMBER" --json title,body --jq '[.title, .body] | join("\n")')"
+          if grep -qF "[skip docs-sync]" <<<"$PR_TEXT"; then
             echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "PR #$PR_NUMBER opted out of docs-sync."
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: oven-sh/setup-bun@v2
         if: steps.skip.outputs.run == 'true'
-
-      - name: Capture merged PR diff
-        if: steps.skip.outputs.run == 'true'
-        run: |
-          git diff "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" > /tmp/merge.diff
-          git diff "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" --name-only > /tmp/merge.files
 
       - name: Install OpenCode
         if: steps.skip.outputs.run == 'true'
@@ -126,7 +147,7 @@ jobs:
           else
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git commit -m "docs: sync after PR #${{ github.event.pull_request.number }} [skip docs-sync]"
+            git commit -m "docs: sync after PR #${{ steps.pr.outputs.number }} [skip docs-sync]"
             git push origin main
           fi
 
@@ -136,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -s /tmp/docs-result.md ]; then
-            gh pr comment "${{ github.event.pull_request.number }}" --body-file /tmp/docs-result.md
+            gh pr comment "${{ steps.pr.outputs.number }}" --body-file /tmp/docs-result.md
           else
             gh pr comment "${{ github.event.pull_request.number }}" --body "Docs agent did not produce a report. Check the workflow logs."
           fi
