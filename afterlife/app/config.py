@@ -86,17 +86,18 @@ class Settings:
     opencode_timeout_seconds: int = field(default_factory=lambda: _env_positive_int(
         "OPENCODE_TIMEOUT", 90))
 
-    # Kilo AI Gateway settings used by the Vercel AI SDK for Python.
-    kilo_api_key: str = field(default_factory=lambda: os.environ.get(
-        "KILO_API_KEY", "").strip())
-    kilo_base_url: str = field(default_factory=lambda: (
-        os.environ.get("KILO_BASE_URL", "").strip().rstrip("/")
-        or "https://ai-gateway.kilo.ai/api/v1"))
-    kilo_model: str = field(default_factory=lambda: (
-        os.environ.get("KILO_MODEL", "").strip()
-        or "google/gemini-2.5-flash"))
-    kilo_timeout_seconds: int = field(default_factory=lambda: _env_positive_int(
-        "KILO_TIMEOUT", 75))
+    # Ollama local/remote endpoint, consumed through Vercel AI SDK's
+    # OpenAI-compatible provider adapter (Ollama exposes /v1/chat/completions).
+    ollama_base_url: str = field(default_factory=lambda: (
+        os.environ.get("OLLAMA_BASE_URL", "").strip().rstrip("/")
+        or "http://127.0.0.1:11434/v1"))
+    ollama_api_key: str = field(default_factory=lambda: os.environ.get(
+        "OLLAMA_API_KEY", "").strip())
+    ollama_model: str = field(default_factory=lambda: (
+        os.environ.get("OLLAMA_MODEL", "").strip()
+        or "qwen3.5:0.8b-mlx"))
+    ollama_timeout_seconds: int = field(default_factory=lambda: _env_positive_int(
+        "OLLAMA_TIMEOUT", 120))
 
     # Allowlisted hosts for the artwork proxy (SSRF guard).
     artwork_hosts: list[str] = field(default_factory=lambda: _env_list(

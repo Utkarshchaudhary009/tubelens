@@ -10,7 +10,7 @@ from fastapi import APIRouter, Body, Depends, Query
 from ..deps import rate_limit
 from ..engine import search_catalog
 from ..errors import BadRequest
-from ..kilo_suggest import KiloSuggestionClient
+from ..ollama_suggest import OllamaSuggestionClient
 from ..models import (
     SuggestResponse,
     SuggestSeed,
@@ -83,7 +83,7 @@ async def suggest_from_text(user_input: str = Body(..., min_length=1, max_length
     if not user_input:
         raise BadRequest("input must not be blank")
     candidates = await _catalog_candidates(user_input)
-    result = await KiloSuggestionClient().suggest(user_input, candidates)
+    result = await OllamaSuggestionClient().suggest(user_input, candidates)
     tracks = _attach_catalog_matches(
         [track.model_dump() for track in result.tracks], candidates
     )

@@ -49,10 +49,10 @@ ANTRA_ENGINE_PATH=/path/to/antra python -m pytest -q
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` | Max proxied artwork payload |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` | Upstream HTTP timeout (seconds) |
 | `ANTRA_API_ARTWORK_HOSTS` | image CDNs | Comma-separated SSRF allowlist |
-| `KILO_API_KEY` | empty | Server-side Kilo Gateway API key required by POST suggestions |
-| `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Kilo OpenAI-compatible API base URL |
-| `KILO_MODEL` | `google/gemini-2.5-flash` | Model ID available in Kilo Gateway |
-| `KILO_TIMEOUT` | `75` | Maximum model request duration in seconds |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434/v1` | Ollama OpenAI-compatible API base URL; must be reachable from Afterlife |
+| `OLLAMA_API_KEY` | `ollama` (fallback) | Optional API key for a protected Ollama-compatible endpoint |
+| `OLLAMA_MODEL` | `qwen3.5:0.8b-mlx` | Ollama model tag |
+| `OLLAMA_TIMEOUT` | `120` | Maximum model request duration in seconds |
 | `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Legacy local `opencode serve` base URL (GET compatibility route) |
 | `OPENCODE_MODEL` | server default | Optional `provider/model` override |
 | `OPENCODE_SERVER_USERNAME` | `opencode` | Basic-auth user for `opencode serve` |
@@ -184,11 +184,18 @@ lookup is best-effort, so suggestions still work when Antra's catalogue engine
 is unavailable.
 
 The implementation uses Vercel's AI SDK for Python with its OpenAI-compatible
-provider adapter pointed at Kilo Gateway. Set `KILO_API_KEY` in the server
-environment; never put it in the Android client. The default model can be
-changed with `KILO_MODEL`. The previous GET `/api/v1/suggest?artist=&song=`
-route remains hidden from the new OpenAPI schema for backwards compatibility
-and still requires the local OpenCode server.
+provider adapter pointed at Ollama's `/v1` API. The default model is
+`qwen3.5:0.8b-mlx`; override it with `OLLAMA_MODEL`. The Ollama server must be
+reachable from the Afterlife host. The `-mlx` model variant is an MLX build,
+so run it on a compatible Apple Silicon Ollama host and set `OLLAMA_BASE_URL`
+to that host when Afterlife runs elsewhere (for example, in the GitHub Actions
+tunnel runner). Do not expose an unauthenticated Ollama port to the public
+internet. The Vercel AI SDK for Python currently offers an OpenAI-compatible
+adapter rather than a dedicated native Ollama provider; this service uses that
+adapter against Ollama's compatible `/v1` endpoint. The separate TypeScript
+community Ollama provider is not used by this Python FastAPI service. The
+previous GET `/api/v1/suggest?artist=&song=` route remains hidden from the new
+OpenAPI schema for backwards compatibility and still uses local OpenCode.
 
 ### Jobs
 Long tasks return `202 Accepted`:

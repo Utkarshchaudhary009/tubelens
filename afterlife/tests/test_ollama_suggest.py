@@ -40,7 +40,7 @@ def test_post_suggest_accepts_one_natural_language_string(client, monkeypatch):
             )
 
     monkeypatch.setattr(suggest_router, "_catalog_candidates", fake_candidates)
-    monkeypatch.setattr(suggest_router, "KiloSuggestionClient", FakeClient)
+    monkeypatch.setattr(suggest_router, "OllamaSuggestionClient", FakeClient)
     response = client.post("/api/v1/suggest", json="dreamy night mix")
 
     assert response.status_code == 200
@@ -66,13 +66,13 @@ def test_post_suggest_requires_a_string(client):
     assert response.status_code == 422
 
 
-def test_post_suggest_returns_gateway_not_configured(client, monkeypatch):
+def test_post_suggest_returns_ollama_not_configured(client, monkeypatch):
     from app.routers import suggest as suggest_router
     from app.errors import FeatureUnavailable
 
     class FakeClient:
         async def suggest(self, user_input, catalog):
-            raise FeatureUnavailable("KILO_API_KEY is not configured")
+            raise FeatureUnavailable("Ollama is not configured")
 
     async def no_candidates(query):
         return []
