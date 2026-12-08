@@ -1,0 +1,133 @@
+# Antra API
+
+A robust, typed FastAPI service wrapping the [Antra](https://github.com/anandprtp/antra)
+engine. It exposes metadata, artwork, lyrics, playlist, audio-analysis and local
+library-maintenance features as endpoints for "mission" consumers, with async
+jobs and SSE progress for long operations.
+
+> **Scope note:** this service intentionally does **not** expose the audio
+> acquisition endpoints (music or podcast downloads). Only catalogue metadata and
+> management of files you already own are served. That keeps the API usable for
+> automation without turning it into a bulk copyrighted-media downloader.
+
+## Quick start
+
+```bash
+cd backend/antra-api
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+
+# Point at the Antra engine checkout (the folder containing `antra/`)
+export ANTRA_ENGINE_PATH=/path/to/antra
+export ANTRA_LIBRARY_ROOT=~/Music
+export ANTRA_ALLOW_WRITES=0          # keep destructive ops off by default
+
+uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
+```
+
+OpenAPI docs: <http://localhost:8080/docs> · health: <http://localhost:8080/health>
+
+Run the tests (offline, engine monkeypatched):
+
+```bash
+pip install pytest httpx
+ANTRA_ENGINE_PATH=/path/to/antra python -m pytest -q
+```
+
+## Configuration (environment)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ANTRA_ENGINE_PATH` | `/tmp/antra` | Checkout containing the `antra` package |
+| `ANTRA_LIBRARY_ROOT` | `~/Music` | Writable root; file/library paths are confined to it |
+| `ANTRA_ALLOW_WRITES` | `0` | Enables dedupe/cleanup/tag/save-path operations |
+| `ANTRA_API_CORS_ORIGINS` | `*` | Comma-separated allowed origins |
+| `ANTRA_API_RATE_LIMIT` | `120` | Requests per minute per client IP |
+| `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` | Max proxied artwork payload |
+| `ANTRA_API_REQUEST_TIMEOUT` | `60` | Upstream HTTP timeout (seconds) |
+| `ANTRA_API_ARTWORK_HOSTS` | image CDNs | Comma-separated SSRF allowlist |
+
+The engine reads its own credentials (`SPOTIFY_*`, `sp_dc` cookie, mirror
+manifest, etc.) as usual; the API never returns secrets.
+
+## Endpoints
+
+All routes are under `/api/v1` unless noted. Every response carries an
+`X-Request-ID`; errors use a stable envelope:
+
+```json
+{"error": {"code": "bad_request", "message": "...", "details": null}, "request_id": "..."}
+```
+
+### System
+| Method | Path | Description |
+|---|---|---|
+| GET | `/health` (root) | Liveness + engine/feature availability |
+| GET | `/api/v1/system/health` | Same health payload |
+| GET | `/api/v1/system/status` | Per-feature engine status |
+| GET | `/api/v1/system/config` | Non-secret runtime config |
+
+### Catalog
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/search?q=&kind=song\|album\|artist&source=apple\|spotify&limit=` | Catalogue search |
+| GET | `/api/v1/artists/search?q=&source=` | Artist search |
+| GET | `/api/v1/discography?artist_url=` | Full artist discography |
+| GET | `/api/v1/discovery?source=&storefront=&genre_id=&genre_name=` | Charts / home feed |
+| GET | `/api/v1/discovery/genres?source=&storefront=` | Genre facets |
+
+### Metadata & artwork
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/track/metadata?url=&fetch_lyrics=&enrich_album_data=` | Resolve a track/album/playlist link to tracks |
+| GET | `/api/v1/artwork?url=&size=` | Proxied, size-selectable cover art |
+| GET | `/api/v1/availability?url=` | Album region/label availability |
+
+### Files (confined to `ANTRA_LIBRARY_ROOT`)
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/v1/files/inspect` | Read tags / embedded art / sidecars |
+| POST | `/api/v1/files/analyze` | Inspection + loudness + spectrogram PNG (base64) |
+| POST | `/api/v1/files/lyrics` | Synced (LRC) + plain lyrics for a track |
+| POST | `/api/v1/files/tag` | Write tags to an existing file (needs writes) |
+
+### Library maintenance
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/library/duplicates/albums` | Duplicate album folders |
+| GET | `/api/v1/library/duplicates/songs` | Duplicate songs |
+| GET | `/api/v1/library/cleanup/candidates` | Reclaimable cache/temp files |
+| POST | `/api/v1/library/dedupe/albums` | Async dedupe (dry-run by default) |
+| POST | `/api/v1/library/dedupe/songs` | Async dedupe |
+| POST | `/api/v1/library/cleanup` | Async cleanup |
+
+### Playlists
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/playlists/formats` | Supported export formats |
+| POST | `/api/v1/playlists/export` | Export to file download or `save_path` |
+| POST | `/api/v1/playlists/import` | Import an Antra JSON playlist payload (multipart) |
+
+### Jobs
+Long tasks return `202 Accepted`:
+
+```json
+{"job_id": "...", "status": "queued", "poll_url": "/api/v1/jobs/<id>", "events_url": "/api/v1/jobs/<id>/events"}
+```
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/jobs` | Recent jobs |
+| GET | `/api/v1/jobs/{id}` | Job status + result |
+| GET | `/api/v1/jobs/{id}/events` | Server-Sent Events progress stream |
+
+## Design
+
+- `app/engine.py` — lazy, defensive adapter; no engine import at boot, so the API
+  runs and reports per-feature availability even on a bare host.
+- `app/errors.py` + global handlers — every failure is a typed JSON envelope.
+- `app/deps.py` — sliding-window rate limiting and path confinement (SSRF/zipslip
+  style guards for artwork and local paths).
+- `app/jobs.py` — bounded in-process thread pool; swap for Redis behind the same
+  interface for multi-replica deployments.
+- Pydantic models in `app/models.py` generate a complete OpenAPI schema.

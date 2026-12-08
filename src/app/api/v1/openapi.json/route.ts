@@ -1562,15 +1562,18 @@ export function buildOpenApiDocument() {
           operationId: "getTunnelUrl",
           summary: "Read a published throwaway tunnel URL",
           description:
-            "Public read of one named tunnel slot (?name=t3 or ?name=transcript, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot's full /pair#token= pairing URL when fresh.",
+            "Public read of one named tunnel slot (?name=t3, ?name=transcript, or ?name=afterlife, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot's full /pair#token= pairing URL when fresh; /afterlife/* redirects to the afterlife slot's Antra API tunnel.",
           parameters: [
             {
               name: "name",
               in: "query",
               required: true,
-              schema: { type: "string", enum: ["t3", "transcript"] },
+              schema: {
+                type: "string",
+                enum: ["t3", "transcript", "afterlife"],
+              },
               description:
-                "Tunnel slot: t3 (T3 remote-dev pairing URL) or transcript (throwaway tts-test helper).",
+                "Tunnel slot: t3 (T3 remote-dev pairing URL), transcript (throwaway tts-test helper), or afterlife (Antra API helper fronted by /afterlife/*).",
             },
           ],
           responses: {
@@ -1605,7 +1608,7 @@ export function buildOpenApiDocument() {
                   properties: {
                     name: {
                       type: "string",
-                      enum: ["t3", "transcript"],
+                      enum: ["t3", "transcript", "afterlife"],
                     },
                     url: {
                       type: "string",

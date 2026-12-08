@@ -61,9 +61,10 @@ function deps(overrides?: Partial<TunnelDeps>): TunnelDeps {
 }
 
 describe("tunnel slots", () => {
-  test("only t3 and transcript are valid", () => {
+  test("only t3, transcript, and afterlife are valid", () => {
     expect(tunnelSlotSchema.safeParse("t3").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("transcript").success).toBe(true);
+    expect(tunnelSlotSchema.safeParse("afterlife").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("").success).toBe(false);
     expect(tunnelSlotSchema.safeParse("tts").success).toBe(false);
     expect(tunnelSlotSchema.safeParse(undefined).success).toBe(false);
@@ -72,6 +73,7 @@ describe("tunnel slots", () => {
   test("each slot maps to its own blob path", () => {
     expect(tunnelBlobPath("t3")).toBe("tunnel-url-t3.json");
     expect(tunnelBlobPath("transcript")).toBe("tunnel-url-transcript.json");
+    expect(tunnelBlobPath("afterlife")).toBe("tunnel-url-afterlife.json");
   });
 });
 
@@ -391,9 +393,10 @@ describe("isT3PairingUrl", () => {
 });
 
 describe("resolveSlot", () => {
-  test("maps t3/transcript, rejects missing/unknown (no default)", () => {
+  test("maps t3/transcript/afterlife, rejects missing/unknown (no default)", () => {
     expect(resolveSlot("t3")).toEqual({ ok: true, slot: "t3" });
     expect(resolveSlot("transcript")).toEqual({ ok: true, slot: "transcript" });
+    expect(resolveSlot("afterlife")).toEqual({ ok: true, slot: "afterlife" });
     for (const raw of [null, undefined, "", "   "]) {
       const res = resolveSlot(raw);
       expect(res.ok).toBe(false);
