@@ -38,7 +38,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: afterlife/requirements.txt
 
@@ -130,6 +130,9 @@ jobs:
         env:
           ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
           OPENCODE_BASE_URL: http://127.0.0.1:4096
+          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+          KILO_BASE_URL: https://ai-gateway.kilo.ai/api/v1
+          KILO_MODEL: google/gemini-2.5-flash
         run: |
           mkdir -p "$ANTRA_LIBRARY_ROOT"
           nohup python3 -m uvicorn app.main:app \
