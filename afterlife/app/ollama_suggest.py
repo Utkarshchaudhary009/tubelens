@@ -46,7 +46,7 @@ class OllamaSuggestionClient:
         try:
             provider = ai.get_provider(
                 "openai",
-                base_url=settings.kilo_base_url,
+                base_url=settings.ollama_base_url,
                 api_key=api_key,
                 client=client,
             )

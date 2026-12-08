@@ -78,7 +78,7 @@ def test_post_suggest_returns_ollama_not_configured(client, monkeypatch):
         return []
 
     monkeypatch.setattr(suggest_router, "_catalog_candidates", no_candidates)
-    monkeypatch.setattr(suggest_router, "KiloSuggestionClient", FakeClient)
+    monkeypatch.setattr(suggest_router, "OllamaSuggestionClient", FakeClient)
     response = client.post("/api/v1/suggest", json="indie rock")
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "feature_unavailable"
