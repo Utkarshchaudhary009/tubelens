@@ -5,10 +5,9 @@ engine. It exposes metadata, artwork, lyrics, playlist, audio-analysis and local
 library-maintenance features as endpoints for "mission" consumers, with async
 jobs and SSE progress for long operations.
 
-> **Scope note:** this service intentionally does **not** expose the audio
-> acquisition endpoints (music or podcast downloads). Only catalogue metadata and
-> management of files you already own are served. That keeps the API usable for
-> automation without turning it into a bulk copyrighted-media downloader.
+> **Audio downloads:** the /api/v1/track/download route delegates downloads
+> to Antra. It requests m4a (AAC) by default to balance quality and file size;
+> clients can override the output using the format query parameter.
 
 ## Quick start
 
@@ -91,8 +90,14 @@ All routes are under `/api/v1` unless noted. Every response carries an
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/v1/track/metadata?url=&fetch_lyrics=&enrich_album_data=` | Resolve a track/album/playlist link to tracks |
+| GET | `/api/v1/track/download?url=&format=m4a` | Download the first resolved track; defaults to M4A/AAC |
 | GET | `/api/v1/artwork?url=&size=` | Proxied, size-selectable cover art |
 | GET | `/api/v1/availability?url=` | Album region/label availability |
+
+The download route accepts these Antra output formats: source, flac, alac,
+m4a, aac, mp3, lossless-16, lossless-24, alac-16, and alac-24. Antra may
+preserve an already-lossy source rather than re-encode it, so requesting m4a
+does not guarantee that every input is re-encoded to 256 kbps.
 
 ### Files (confined to `ANTRA_LIBRARY_ROOT`)
 | Method | Path | Description |

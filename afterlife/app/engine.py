@@ -6,9 +6,8 @@ its heavy dependencies to be installed, so the API can boot, serve ``/health``
 and report which features are available even on a bare machine.
 
 Design rules:
-* No acquisition endpoints. This adapter deliberately omits music/podcast
-  audio download functions; the API surface is metadata + local library
-  management only.
+* Audio downloads are delegated to Antra through download_by_url; the
+  requested output format is passed through RuntimeOptions.
 * Every engine exception is wrapped in an :class:`AppError` so callers receive
   a stable JSON error envelope instead of a traceback.
 * Returned objects are normalised to JSON-safe primitives.
@@ -317,7 +316,8 @@ def resolve_metadata(url: str, *, fetch_lyrics: Optional[bool] = None,
 
 
 def download_by_url(url: str, *, fetch_lyrics: Optional[bool] = None,
-                    enrich_album_data: Optional[bool] = None) -> list[dict]:
+                    enrich_album_data: Optional[bool] = None,
+                    output_format: Optional[str] = None) -> list[dict]:
     require_feature("metadata")
     url = (url or "").strip()
     if not url:
@@ -325,7 +325,10 @@ def download_by_url(url: str, *, fetch_lyrics: Optional[bool] = None,
     service = get_service()
     options_mod = _import("antra.core.service")
     options = options_mod.RuntimeOptions(
-        fetch_lyrics=fetch_lyrics, enrich_album_data=enrich_album_data)
+        fetch_lyrics=fetch_lyrics,
+        enrich_album_data=enrich_album_data,
+        output_format=output_format,
+    )
     tracks = _call("metadata resolve", service.fetch_playlist_tracks, url, options=options)
     if not tracks:
         raise BadRequest("no tracks resolved from url")

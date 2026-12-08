@@ -1,7 +1,7 @@
 """Track metadata, artwork proxy and availability endpoints."""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import FileResponse
@@ -42,9 +42,21 @@ async def track_download(
     url: str = Query(..., min_length=1, description="Track or playlist URL"),
     fetch_lyrics: Optional[bool] = None,
     enrich_album_data: Optional[bool] = None,
+    output_format: Literal[
+        "source", "flac", "alac", "m4a", "aac", "mp3",
+        "lossless-16", "lossless-24", "alac-16", "alac-24",
+    ] = Query(
+        "m4a",
+        alias="format",
+        description="Audio output format. Defaults to AAC in an M4A container.",
+    ),
 ) -> FileResponse:
-    results = download_by_url(url, fetch_lyrics=fetch_lyrics,
-                             enrich_album_data=enrich_album_data)
+    results = download_by_url(
+        url,
+        fetch_lyrics=fetch_lyrics,
+        enrich_album_data=enrich_album_data,
+        output_format=output_format,
+    )
     if not results:
         raise BadRequest("no download result")
     file_path = results[0].get("file_path")

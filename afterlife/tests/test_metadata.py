@@ -32,6 +32,92 @@ def test_track_metadata_success(client, monkeypatch):
     assert body["playlist_name"] == "Test Playlist"
 
 
+def test_track_download_defaults_to_m4a(client, monkeypatch, tmp_path):
+    output = tmp_path / "download.m4a"
+    output.write_bytes(b"audio-data")
+    calls = {}
+
+    def fake_download(url, **kwargs):
+        calls.update(url=url, **kwargs)
+        return [{"file_path": str(output)}]
+
+    monkeypatch.setattr(metadata, "download_by_url", fake_download)
+    r = client.get(
+        "/api/v1/track/download",
+        params={"url": "https://example.com/track"},
+    )
+
+    assert r.status_code == 200
+    assert r.content == b"audio-data"
+    assert calls["output_format"] == "m4a"
+
+
+def test_track_download_allows_format_override(client, monkeypatch, tmp_path):
+    output = tmp_path / "download.flac"
+    output.write_bytes(b"flac-data")
+    calls = {}
+
+    def fake_download(url, **kwargs):
+        calls.update(url=url, **kwargs)
+        return [{"file_path": str(output)}]
+
+    monkeypatch.setattr(metadata, "download_by_url", fake_download)
+    r = client.get(
+        "/api/v1/track/download",
+        params={"url": "https://example.com/track", "format": "flac"},
+    )
+
+    assert r.status_code == 200
+    assert r.content == b"flac-data"
+    assert calls["output_format"] == "flac"
+
+
+def test_track_download_rejects_unknown_format(client):
+    r = client.get(
+        "/api/v1/track/download",
+        params={"url": "https://example.com/track", "format": "wav"},
+    )
+    assert r.status_code == 422
+
+
+def test_download_by_url_passes_format_to_antra(monkeypatch):
+    from types import SimpleNamespace
+    import app.engine as engine
+
+    captured = {}
+
+    class RuntimeOptions:
+        def __init__(self, **kwargs):
+            self.values = kwargs
+
+    class FakeService:
+        def fetch_playlist_tracks(self, url, *, options):
+            captured["resolve_options"] = options
+            return ["resolved-track"]
+
+        def download_tracks(self, tracks, *, options):
+            captured["download_options"] = options
+            return []
+
+    monkeypatch.setattr(engine, "require_feature", lambda feature: None)
+    monkeypatch.setattr(engine, "get_service", lambda: FakeService())
+    monkeypatch.setattr(
+        engine,
+        "_import",
+        lambda dotted: SimpleNamespace(RuntimeOptions=RuntimeOptions),
+    )
+    monkeypatch.setattr(
+        engine,
+        "_call",
+        lambda feature, fn, *args, **kwargs: fn(*args, **kwargs),
+    )
+
+    assert engine.download_by_url(
+        "https://example.com/track", output_format="m4a"
+    ) == []
+    assert captured["download_options"].values["output_format"] == "m4a"
+
+
 def test_artwork_success(client, monkeypatch):
     monkeypatch.setattr(metadata, "fetch_artwork", lambda url, size: (b"abc", "image/jpeg"))
 
