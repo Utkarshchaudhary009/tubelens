@@ -54,6 +54,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r afterlife/requirements.txt
 
+      - name: Fetch Antra engine + runtime deps
+        run: |
+          # The API is a thin wrapper; search/metadata/lyrics only work when
+          # the engine package is importable from ANTRA_ENGINE_PATH. Pin the
+          # engine commit so runs are reproducible.
+          git init "$ANTRA_ENGINE_PATH"
+          git -C "$ANTRA_ENGINE_PATH" remote add origin https://github.com/anandprtp/antra
+          git -C "$ANTRA_ENGINE_PATH" fetch --depth 1 origin 88503658bfb3359a96bc1db70c0aad14be675ef1
+          git -C "$ANTRA_ENGINE_PATH" checkout --detach FETCH_HEAD
+          pip install -r "$ANTRA_ENGINE_PATH/requirements-runtime.txt"
+          python -c "import antra.core.service; print('antra.core.service importable')"
+
       - name: Start Antra API (127.0.0.1:${{ env.LOCAL_PORT }})
         env:
           ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
