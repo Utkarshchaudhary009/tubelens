@@ -133,6 +133,7 @@ jobs:
           KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
           KILO_BASE_URL: https://ai-gateway.kilo.ai/api/v1
           KILO_MODEL: google/gemini-2.5-flash
+          KILO_TIMEOUT: "75"
         run: |
           mkdir -p "$ANTRA_LIBRARY_ROOT"
           nohup python3 -m uvicorn app.main:app \

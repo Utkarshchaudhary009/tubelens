@@ -52,6 +52,7 @@ ANTRA_ENGINE_PATH=/path/to/antra python -m pytest -q
 | `KILO_API_KEY` | empty | Server-side Kilo Gateway API key required by POST suggestions |
 | `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Kilo OpenAI-compatible API base URL |
 | `KILO_MODEL` | `google/gemini-2.5-flash` | Model ID available in Kilo Gateway |
+| `KILO_TIMEOUT` | `75` | Maximum model request duration in seconds |
 | `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Legacy local `opencode serve` base URL (GET compatibility route) |
 | `OPENCODE_MODEL` | server default | Optional `provider/model` override |
 | `OPENCODE_SERVER_USERNAME` | `opencode` | Basic-auth user for `opencode serve` |

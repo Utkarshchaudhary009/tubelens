@@ -95,6 +95,8 @@ class Settings:
     kilo_model: str = field(default_factory=lambda: (
         os.environ.get("KILO_MODEL", "").strip()
         or "google/gemini-2.5-flash"))
+    kilo_timeout_seconds: int = field(default_factory=lambda: _env_positive_int(
+        "KILO_TIMEOUT", 75))
 
     # Allowlisted hosts for the artwork proxy (SSRF guard).
     artwork_hosts: list[str] = field(default_factory=lambda: _env_list(
