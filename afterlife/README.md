@@ -49,7 +49,10 @@ ANTRA_ENGINE_PATH=/path/to/antra python -m pytest -q
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` | Max proxied artwork payload |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` | Upstream HTTP timeout (seconds) |
 | `ANTRA_API_ARTWORK_HOSTS` | image CDNs | Comma-separated SSRF allowlist |
-| `KILO_API_KEY` | empty | Server-side Kilo Gateway API key required by POST suggestions |\n| `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Kilo OpenAI-compatible API base URL |\n| `KILO_MODEL` | `google/gemini-2.5-flash` | Model ID available in Kilo Gateway |\n| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Legacy local `opencode serve` base URL (GET compatibility route) |
+| `KILO_API_KEY` | empty | Server-side Kilo Gateway API key required by POST suggestions |
+| `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Kilo OpenAI-compatible API base URL |
+| `KILO_MODEL` | `google/gemini-2.5-flash` | Model ID available in Kilo Gateway |
+| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Legacy local `opencode serve` base URL (GET compatibility route) |
 | `OPENCODE_MODEL` | server default | Optional `provider/model` override |
 | `OPENCODE_SERVER_USERNAME` | `opencode` | Basic-auth user for `opencode serve` |
 | `OPENCODE_SERVER_PASSWORD` | empty | Basic-auth password for `opencode serve` |
