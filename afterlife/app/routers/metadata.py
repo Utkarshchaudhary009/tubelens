@@ -4,8 +4,10 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Response
+from fastapi.responses import FileResponse
 
 from ..deps import rate_limit
+from ..errors import BadRequest
 from ..engine import fetch_artwork, lookup_availability, resolve_metadata, download_by_url
 from ..models import MetadataResponse
 
@@ -40,9 +42,23 @@ async def track_download(
     url: str = Query(..., min_length=1, description="Track or playlist URL"),
     fetch_lyrics: Optional[bool] = None,
     enrich_album_data: Optional[bool] = None,
-) -> dict:
-    return {"url": url, "results": download_by_url(
-        url, fetch_lyrics=fetch_lyrics, enrich_album_data=enrich_album_data)}
+) -> FileResponse:
+    results = download_by_url(url, fetch_lyrics=fetch_lyrics,
+                             enrich_album_data=enrich_album_data)
+    if not results:
+        raise BadRequest("no download result")
+    file_path = results[0].get("file_path")
+    if not file_path:
+        raise BadRequest("no file produced")
+    from pathlib import Path
+    p = Path(file_path)
+    if not p.exists():
+        raise BadRequest("downloaded file not found")
+    return FileResponse(path=str(p), filename=p.name,
+                       media_type="application/octet-stream")
+
+
+@router.get("/availability")
 async def availability(
     url: str = Query(..., min_length=1, description="Album URL"),
 ) -> dict:
