@@ -200,3 +200,19 @@ class SuggestResponse(_Base):
     playlists: list[SuggestPlaylist] = Field(default_factory=list)
     artists: list[SuggestArtist] = Field(default_factory=list)
     songs: list[SuggestSong] = Field(default_factory=list)
+
+
+class SuggestRequest(_Base):
+    input: str = Field(min_length=1, max_length=2000,
+                       description="Natural-language music request or listening preference")
+
+
+class AISuggestResponse(_Base):
+    input: str
+    mode: str
+    title: str
+    description: str = ""
+    count: int
+    tracks: list[dict[str, Any]] = Field(default_factory=list)
+    catalog_candidates: int = 0
+    catalog_matches: int = 0

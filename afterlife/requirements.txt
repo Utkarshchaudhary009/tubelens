@@ -10,3 +10,6 @@ python-multipart>=0.0.9
 # Official Python SDK for the local OpenCode server (`opencode serve`).
 # Pin the alpha to the same v1 API as the CLI version used in CI.
 opencode-ai==0.1.0a36
+
+# Vercel AI SDK for Python + its OpenAI-compatible provider adapter (Kilo Gateway).
+ai[openai]>=0.1.0

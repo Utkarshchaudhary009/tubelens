@@ -86,6 +86,16 @@ class Settings:
     opencode_timeout_seconds: int = field(default_factory=lambda: _env_positive_int(
         "OPENCODE_TIMEOUT", 90))
 
+    # Kilo AI Gateway settings used by the Vercel AI SDK for Python.
+    kilo_api_key: str = field(default_factory=lambda: os.environ.get(
+        "KILO_API_KEY", "").strip())
+    kilo_base_url: str = field(default_factory=lambda: (
+        os.environ.get("KILO_BASE_URL", "").strip().rstrip("/")
+        or "https://ai-gateway.kilo.ai/api/v1"))
+    kilo_model: str = field(default_factory=lambda: (
+        os.environ.get("KILO_MODEL", "").strip()
+        or "google/gemini-2.5-flash"))
+
     # Allowlisted hosts for the artwork proxy (SSRF guard).
     artwork_hosts: list[str] = field(default_factory=lambda: _env_list(
         "ANTRA_API_ARTWORK_HOSTS",

@@ -49,7 +49,7 @@ ANTRA_ENGINE_PATH=/path/to/antra python -m pytest -q
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` | Max proxied artwork payload |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` | Upstream HTTP timeout (seconds) |
 | `ANTRA_API_ARTWORK_HOSTS` | image CDNs | Comma-separated SSRF allowlist |
-| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Local `opencode serve` base URL |
+| `KILO_API_KEY` | empty | Server-side Kilo Gateway API key required by POST suggestions |\n| `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Kilo OpenAI-compatible API base URL |\n| `KILO_MODEL` | `google/gemini-2.5-flash` | Model ID available in Kilo Gateway |\n| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Legacy local `opencode serve` base URL (GET compatibility route) |
 | `OPENCODE_MODEL` | server default | Optional `provider/model` override |
 | `OPENCODE_SERVER_USERNAME` | `opencode` | Basic-auth user for `opencode serve` |
 | `OPENCODE_SERVER_PASSWORD` | empty | Basic-auth password for `opencode serve` |
@@ -124,30 +124,67 @@ does not guarantee that every input is re-encoded to 256 kbps.
 | POST | `/api/v1/playlists/export` | Export to file download or `save_path` |
 | POST | `/api/v1/playlists/import` | Import an Antra JSON playlist payload (multipart) |
 
-### Suggestions
+### AI music suggestions
+
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/v1/suggest?artist=&song=` | Mix, playlist, artist and song ideas from the local OpenCode server |
+| POST | `/api/v1/suggest` | Interpret one natural-language string and return an AI-curated song list or mix |
 
-`artist` and `song` are required. The response echoes the seed and returns four
-grouped lists:
+Request body (the only user input is one string):
+
+```json
+{"input": "Make me a dreamy late-night mix with Radiohead, Beach House and similar artists"}
+```
+
+The AI chooses `mode: "songs"` for a recommendation list or `mode: "mix"`
+for a sequenced playlist-style mix. The response includes a title, description,
+track reasons, and catalogue enrichment:
 
 ```json
 {
-  "seed": {"artist": "Radiohead", "song": "Creep"},
-  "mix": {"title": "...", "description": "...", "tracks": [{"title": "...", "artist": "..."}]},
-  "playlists": [{"title": "...", "description": "...", "tracks": []}],
-  "artists": [{"name": "...", "reason": "..."}],
-  "songs": [{"title": "...", "artist": "...", "reason": "..."}]
+  "input": "...",
+  "mode": "mix",
+  "title": "After Hours, Slowly",
+  "description": "...",
+  "count": 16,
+  "tracks": [
+    {
+      "title": "Example Track",
+      "artist": "Example Artist",
+      "reason": "Fits the hazy, slow-building mood.",
+      "catalog_verified": true,
+      "catalog": {
+        "title": "Example Track",
+        "artist": "Example Artist",
+        "album": "...",
+        "duration_ms": 240000,
+        "artwork_url": "...",
+        "url": "...",
+        "catalog_id": "...",
+        "source": "apple"
+      }
+    }
+  ],
+  "catalog_candidates": 20,
+  "catalog_matches": 12
 }
 ```
 
-Suggestions require a reachable `opencode serve` (see `.env.example`); if the
-server is down the endpoint returns `503 feature_unavailable`, and if the model
-fails or times out it returns `502 upstream_error`. Tools are disabled for these
-requests, so the model only returns text. The default `OPENCODE_TIMEOUT` is 90s
-to stay under Cloudflare's ~100s origin limit; raise it only when calling the API
-directly.
+Before calling the model, Afterlife searches the Apple and Spotify catalogues
+in parallel using the supplied text and passes up to 20 real catalogue
+candidates as context. AI-selected tracks are matched back to that data; the
+`catalog_verified` flag is true only for an exact normalized title + artist
+match. A track without a match can still be a useful model suggestion, but
+clients should resolve it through `/api/v1/search` before playback. Catalogue
+lookup is best-effort, so suggestions still work when Antra's catalogue engine
+is unavailable.
+
+The implementation uses Vercel's AI SDK for Python with its OpenAI-compatible
+provider adapter pointed at Kilo Gateway. Set `KILO_API_KEY` in the server
+environment; never put it in the Android client. The default model can be
+changed with `KILO_MODEL`. The previous GET `/api/v1/suggest?artist=&song=`
+route remains hidden from the new OpenAPI schema for backwards compatibility
+and still requires the local OpenCode server.
 
 ### Jobs
 Long tasks return `202 Accepted`:
