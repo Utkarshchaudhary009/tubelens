@@ -81,12 +81,28 @@ jobs:
       - name: Start Cloudflare quick tunnel
         id: tunnel
         run: |
-          nohup cloudflared tunnel --url "http://127.0.0.1:$LOCAL_PORT" --no-autoupdate > /tmp/cloudflared.log 2>&1 &
           TUNNEL_URL=""
-          for i in $(seq 1 45); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+          # Quick-tunnel provisioning can answer 429 when many account-less
+          # tunnels are created in a short window. Retry with backoff instead
+          # of failing the whole session on the first throttle.
+          for attempt in $(seq 1 6); do
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --url "http://127.0.0.1:$LOCAL_PORT" --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 45); do
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then break; fi
+              if grep -q 'status 429' /tmp/cloudflared.log 2>/dev/null; then
+                echo "cloudflared throttled (429) on attempt $attempt."
+                break
+              fi
+              sleep 2
+            done
             if [ -n "$TUNNEL_URL" ]; then break; fi
-            sleep 2
+            kill "$CF_PID" 2>/dev/null || true
+            wait "$CF_PID" 2>/dev/null || true
+            echo "attempt $attempt/6 failed; backing off $((attempt * 30))s..."
+            sleep $((attempt * 30))
           done
           if [ -z "$TUNNEL_URL" ]; then
             echo "FAILED to get tunnel URL. cloudflared log:"
