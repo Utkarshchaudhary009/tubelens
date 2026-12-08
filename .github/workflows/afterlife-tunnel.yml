@@ -29,7 +29,6 @@ jobs:
     timeout-minutes: 350
     env:
       ANTRA_ENGINE_PATH: /tmp/antra
-      ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
       ANTRA_ALLOW_WRITES: "0"
       API_BASE: https://tubelens-neon.vercel.app
       TUNNEL_SLOT: afterlife
@@ -56,6 +55,8 @@ jobs:
           pip install -r afterlife/requirements.txt
 
       - name: Start Antra API (127.0.0.1:${{ env.LOCAL_PORT }})
+        env:
+          ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
         run: |
           mkdir -p "$ANTRA_LIBRARY_ROOT"
           nohup python3 -m uvicorn app.main:app \
