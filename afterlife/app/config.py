@@ -27,6 +27,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    value = _env_int(name, default)
+    return value if value > 0 else default
+
+
 def _env_list(name: str, default: list[str]) -> list[str]:
     raw = os.environ.get(name)
     if not raw:
@@ -65,6 +70,21 @@ class Settings:
 
     request_timeout_seconds: int = field(default_factory=lambda: _env_int(
         "ANTRA_API_REQUEST_TIMEOUT", 60))
+
+    # Locally running OpenCode server (`opencode serve`) used by /api/v1/suggest.
+    # The server owns provider credentials and answers with its default model
+    # unless OPENCODE_MODEL pins one (provider/model format).
+    opencode_base_url: str = field(default_factory=lambda: (
+        os.environ.get("OPENCODE_BASE_URL", "").strip().rstrip("/")
+        or "http://127.0.0.1:4096"))
+    opencode_model: str = field(default_factory=lambda: os.environ.get(
+        "OPENCODE_MODEL", "").strip())
+    opencode_server_username: str = field(default_factory=lambda: os.environ.get(
+        "OPENCODE_SERVER_USERNAME", "opencode").strip() or "opencode")
+    opencode_server_password: str = field(default_factory=lambda: os.environ.get(
+        "OPENCODE_SERVER_PASSWORD", "").strip())
+    opencode_timeout_seconds: int = field(default_factory=lambda: _env_positive_int(
+        "OPENCODE_TIMEOUT", 90))
 
     # Allowlisted hosts for the artwork proxy (SSRF guard).
     artwork_hosts: list[str] = field(default_factory=lambda: _env_list(

@@ -7,3 +7,6 @@ mutagen>=1.47.0
 pillow>=10.0.0
 spotipy>=2.23.0
 python-multipart>=0.0.9
+# Official Python SDK for the local OpenCode server (`opencode serve`).
+# Pin the alpha to the same v1 API as the CLI version used in CI.
+opencode-ai==0.1.0a36

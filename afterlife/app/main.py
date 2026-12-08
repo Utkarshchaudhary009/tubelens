@@ -12,7 +12,16 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .config import get_settings
 from .errors import AppError
-from .routers import catalog, files, jobs, library, metadata, playlists, system
+from .routers import (
+    catalog,
+    files,
+    jobs,
+    library,
+    metadata,
+    playlists,
+    suggest,
+    system,
+)
 
 logger = logging.getLogger("antra_api")
 
@@ -95,6 +104,7 @@ def create_app() -> FastAPI:
     app.include_router(library.router, prefix="/api/v1", tags=["library"])
     app.include_router(playlists.router, prefix="/api/v1", tags=["playlists"])
     app.include_router(jobs.router, prefix="/api/v1", tags=["jobs"])
+    app.include_router(suggest.router, prefix="/api/v1", tags=["suggest"])
 
     @app.get("/", include_in_schema=False)
     async def root():

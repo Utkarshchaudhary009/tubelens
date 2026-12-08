@@ -47,4 +47,5 @@ async def system_config() -> dict:
         "rate_limit_per_minute": s.rate_limit_per_minute,
         "max_artwork_bytes": s.max_artwork_bytes,
         "cors_origins": s.cors_origins,
+        "opencode_model": s.opencode_model or None,
     }

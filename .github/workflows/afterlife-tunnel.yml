@@ -66,9 +66,70 @@ jobs:
           pip install -r "$ANTRA_ENGINE_PATH/requirements-runtime.txt"
           PYTHONPATH="$ANTRA_ENGINE_PATH" python -c "import antra.core.service; print('antra.core.service importable')"
 
+      - name: Install OpenCode globally
+        run: |
+          set -euo pipefail
+          npm install --global opencode-ai@1.19.6
+          NPM_GLOBAL_BIN="$(npm prefix --global)/bin"
+          echo "$NPM_GLOBAL_BIN" >> "$GITHUB_PATH"
+          export PATH="$NPM_GLOBAL_BIN:$PATH"
+          command -v opencode
+          opencode --version
+
+      - name: Start local OpenCode server
+        env:
+          OPENCODE_CONFIG: /tmp/opencode-afterlife.json
+        run: |
+          set -euo pipefail
+          cat > "$OPENCODE_CONFIG" <<'EOF'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "permission": {
+              "*": "deny",
+              "bash": "deny",
+              "edit": "deny",
+              "read": "deny",
+              "glob": "deny",
+              "grep": "deny",
+              "list": "deny",
+              "lsp": "deny",
+              "external_directory": "deny",
+              "webfetch": "deny",
+              "websearch": "deny",
+              "task": "deny",
+              "skill": "deny",
+              "apply_patch": "deny",
+              "todowrite": "deny",
+              "question": "deny",
+              "doom_loop": "deny"
+            }
+          }
+          EOF
+          mkdir -p /tmp/opencode-afterlife
+          (cd /tmp/opencode-afterlife && nohup opencode serve \
+            --hostname 127.0.0.1 --port 4096 \
+            > /tmp/opencode-serve.log 2>&1 &)
+          AUTH=()
+          if [ -n "${OPENCODE_SERVER_PASSWORD:-}" ]; then
+            AUTH=(-u "${OPENCODE_SERVER_USERNAME:-opencode}:${OPENCODE_SERVER_PASSWORD}")
+          fi
+          for i in $(seq 1 60); do
+            if curl -sf "${AUTH[@]}" http://127.0.0.1:4096/experimental/tool/ids >/dev/null \
+              || curl -sf "${AUTH[@]}" http://127.0.0.1:4096/config >/dev/null; then
+              echo "OpenCode server is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "OpenCode server did not become ready; log:"
+          tail -n 100 /tmp/opencode-serve.log
+          exit 1
+
       - name: Start Antra API (127.0.0.1:${{ env.LOCAL_PORT }})
         env:
           ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
+          OPENCODE_BASE_URL: http://127.0.0.1:4096
         run: |
           mkdir -p "$ANTRA_LIBRARY_ROOT"
           nohup python3 -m uvicorn app.main:app \
@@ -143,8 +204,31 @@ jobs:
       - name: Publish + keep alive (replaces the previous session)
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          OPENCODE_CONFIG: /tmp/opencode-afterlife.json
         run: |
           TUNNEL_URL="${{ steps.tunnel.outputs.tunnel }}"
+          AUTH=()
+          if [ -n "${OPENCODE_SERVER_PASSWORD:-}" ]; then
+            AUTH=(-u "${OPENCODE_SERVER_USERNAME:-opencode}:${OPENCODE_SERVER_PASSWORD}")
+          fi
+          ensure_opencode() {
+            if curl -sf "${AUTH[@]}" http://127.0.0.1:4096/config >/dev/null; then
+              return 0
+            fi
+            echo "OpenCode server is down; restarting."
+            (cd /tmp/opencode-afterlife && nohup opencode serve \
+              --hostname 127.0.0.1 --port 4096 \
+              > /tmp/opencode-serve.log 2>&1 &)
+            for _ in $(seq 1 30); do
+              if curl -sf "${AUTH[@]}" http://127.0.0.1:4096/config >/dev/null; then
+                echo "OpenCode server restarted."
+                return 0
+              fi
+              sleep 2
+            done
+            echo "OpenCode server restart failed; check /tmp/opencode-serve.log."
+            return 1
+          }
           publish() {
             if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
               echo "TUNNEL_UPDATE_TOKEN not set; artifact remains the only pointer."
@@ -168,6 +252,7 @@ jobs:
           DEAD=0
           for i in $(seq 1 10); do
             sleep 1740
+            ensure_opencode || true
             if curl -sf "http://127.0.0.1:$LOCAL_PORT/health" >/dev/null \
               && curl -sf "$TUNNEL_URL/health" >/dev/null; then
               DEAD=0

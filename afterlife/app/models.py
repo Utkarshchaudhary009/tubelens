@@ -159,3 +159,44 @@ class JobStatus(_Base):
     duration_seconds: float
     result: Any = None
     error: Optional[str] = None
+
+
+class SuggestSeed(_Base):
+    artist: str
+    song: str
+
+
+class SuggestTrack(_Base):
+    title: str
+    artist: Optional[str] = None
+
+
+class SuggestMix(_Base):
+    title: str
+    description: Optional[str] = None
+    tracks: list[SuggestTrack] = Field(default_factory=list)
+
+
+class SuggestPlaylist(_Base):
+    title: str
+    description: Optional[str] = None
+    tracks: list[SuggestTrack] = Field(default_factory=list)
+
+
+class SuggestArtist(_Base):
+    name: str
+    reason: Optional[str] = None
+
+
+class SuggestSong(_Base):
+    title: str
+    artist: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class SuggestResponse(_Base):
+    seed: SuggestSeed
+    mix: SuggestMix
+    playlists: list[SuggestPlaylist] = Field(default_factory=list)
+    artists: list[SuggestArtist] = Field(default_factory=list)
+    songs: list[SuggestSong] = Field(default_factory=list)

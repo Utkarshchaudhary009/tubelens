@@ -22,6 +22,10 @@ export ANTRA_ENGINE_PATH=/path/to/antra
 export ANTRA_LIBRARY_ROOT=~/Music
 export ANTRA_ALLOW_WRITES=0          # keep destructive ops off by default
 
+# Optional: run the local OpenCode server used by /api/v1/suggest.
+npm install --global opencode-ai@1.19.6
+opencode serve --hostname 127.0.0.1 --port 4096 &
+
 uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
 ```
 
@@ -46,9 +50,16 @@ ANTRA_ENGINE_PATH=/path/to/antra python -m pytest -q
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` | Max proxied artwork payload |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` | Upstream HTTP timeout (seconds) |
 | `ANTRA_API_ARTWORK_HOSTS` | image CDNs | Comma-separated SSRF allowlist |
+| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | Local `opencode serve` base URL |
+| `OPENCODE_MODEL` | server default | Optional `provider/model` override |
+| `OPENCODE_SERVER_USERNAME` | `opencode` | Basic-auth user for `opencode serve` |
+| `OPENCODE_SERVER_PASSWORD` | empty | Basic-auth password for `opencode serve` |
+| `OPENCODE_TIMEOUT` | `90` | Suggestion timeout (seconds) |
 
 The engine reads its own credentials (`SPOTIFY_*`, `sp_dc` cookie, mirror
-manifest, etc.) as usual; the API never returns secrets.
+manifest, etc.) as usual; the API never returns secrets. The OpenCode server
+owns model/provider credentials and uses its default model unless
+`OPENCODE_MODEL` pins one.
 
 ## Endpoints
 
@@ -108,6 +119,31 @@ All routes are under `/api/v1` unless noted. Every response carries an
 | POST | `/api/v1/playlists/export` | Export to file download or `save_path` |
 | POST | `/api/v1/playlists/import` | Import an Antra JSON playlist payload (multipart) |
 
+### Suggestions
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/suggest?artist=&song=` | Mix, playlist, artist and song ideas from the local OpenCode server |
+
+`artist` and `song` are required. The response echoes the seed and returns four
+grouped lists:
+
+```json
+{
+  "seed": {"artist": "Radiohead", "song": "Creep"},
+  "mix": {"title": "...", "description": "...", "tracks": [{"title": "...", "artist": "..."}]},
+  "playlists": [{"title": "...", "description": "...", "tracks": []}],
+  "artists": [{"name": "...", "reason": "..."}],
+  "songs": [{"title": "...", "artist": "...", "reason": "..."}]
+}
+```
+
+Suggestions require a reachable `opencode serve` (see `.env.example`); if the
+server is down the endpoint returns `503 feature_unavailable`, and if the model
+fails or times out it returns `502 upstream_error`. Tools are disabled for these
+requests, so the model only returns text. The default `OPENCODE_TIMEOUT` is 90s
+to stay under Cloudflare's ~100s origin limit; raise it only when calling the API
+directly.
+
 ### Jobs
 Long tasks return `202 Accepted`:
 
@@ -130,4 +166,6 @@ Long tasks return `202 Accepted`:
   style guards for artwork and local paths).
 - `app/jobs.py` — bounded in-process thread pool; swap for Redis behind the same
   interface for multi-replica deployments.
+- `app/opencode.py` — async client for a local `opencode serve`; disables tools,
+  resolves the server's default model, and normalizes model JSON defensively.
 - Pydantic models in `app/models.py` generate a complete OpenAPI schema.
