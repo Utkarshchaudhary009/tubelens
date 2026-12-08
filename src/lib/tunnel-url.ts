@@ -19,11 +19,17 @@ import { readBoundedJson } from "./validate";
  * `/pair#token=` URL posted by the remote-t3 workflow — the fragment carries
  * the token so /dev/t3 can auto-pair); `transcript` = throwaway tts-test
  * helper (speak/transcript server published by the tts-tunnel-test workflow);
- * `afterlife` = the Antra API (FastAPI) published by the afterlife-tunnel
- * workflow and fronted by the stable `/afterlife/*` redirect. Slots are
- * independent blobs; concurrent publishers to the SAME slot are
- * last-writer-wins (runId identifies the winner). */
-export const tunnelSlotSchema = z.enum(["t3", "transcript", "afterlife"]);
+ * `decision` = throwaway decision-model helper (Ollama + Qwen3-0.6B published
+ * by the decision-tunnel-test workflow); `afterlife` = the Antra API (FastAPI)
+ * published by the afterlife-tunnel workflow and fronted by the stable
+ * `/afterlife/*` redirect. Slots are independent blobs; concurrent publishers
+ * to the SAME slot are last-writer-wins (runId identifies the winner). */
+export const tunnelSlotSchema = z.enum([
+  "t3",
+  "transcript",
+  "decision",
+  "afterlife",
+]);
 export type TunnelSlot = z.infer<typeof tunnelSlotSchema>;
 
 /** Blob pathname for a slot's tunnel pointer (overwritten every run). */
@@ -152,7 +158,7 @@ export async function handleTunnelGet(req: NextRequest, deps: TunnelDeps) {
  * (bare GET/?name=nope must be 400, never a 200 null). */
 export function resolveSlot(
   raw: unknown,
-  hint = "Pass ?name=t3, ?name=transcript, or ?name=afterlife — e.g. GET /api/v1/tunnel-url?name=t3.",
+  hint = "Pass ?name=t3, ?name=transcript, ?name=decision, or ?name=afterlife — e.g. GET /api/v1/tunnel-url?name=t3.",
 ):
   | { ok: true; slot: TunnelSlot }
   | {
@@ -219,7 +225,7 @@ export async function handleTunnelWrite(req: NextRequest, deps: TunnelDeps) {
       : undefined;
   const slot = resolveSlot(
     bodyName === undefined ? req.nextUrl.searchParams.get("name") : bodyName,
-    "Send {name: 't3'}, {name: 'transcript'}, or {name: 'afterlife'} in the JSON body (or ?name=t3 / ?name=transcript / ?name=afterlife) — those are the only tunnel slots.",
+    "Send {name: 't3'}, {name: 'transcript'}, {name: 'decision'}, or {name: 'afterlife'} in the JSON body (or ?name=t3 / ?name=transcript / ?name=decision / ?name=afterlife) — those are the only tunnel slots.",
   );
   if (!slot.ok) {
     return errorResponse(requestId, slot.error);

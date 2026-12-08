@@ -1,0 +1,123 @@
+# Experiment: expose a lite decision model (Qwen3-0.6B via Ollama) through a
+# free Cloudflare quick tunnel, mirroring tts-tunnel-test. Trigger from the
+# Actions tab; the job stays alive ~30 min, then the URL expires.
+#
+# The Vercel API consumes this via POST /api/v1/decide, which resolves the
+# `decision` tunnel slot from Vercel Blob (published below).
+name: decision-tunnel-test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama --version
+
+      - name: Start Ollama and pull Qwen3-0.6B
+        run: |
+          # The install script normally leaves a systemd service running; if it
+          # did not (or systemd is unavailable), start it in the background.
+          if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            nohup ollama serve > /tmp/ollama.log 2>&1 &
+          fi
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          ollama pull qwen3:0.6b
+          echo "--- installed models ---"
+          curl -sf http://127.0.0.1:11434/api/tags | head -c 800
+          echo ""
+
+      - name: Smoke-test the decision model locally
+        run: |
+          curl -sf http://127.0.0.1:11434/v1/chat/completions \
+            -H 'content-type: application/json' \
+            -d '{"model":"qwen3:0.6b","messages":[{"role":"system","content":"Reply with ONLY the JSON {\"decision\":\"ok\"}."},{"role":"user","content":"Say ok."}],"max_tokens":32,"temperature":0,"stream":false,"response_format":{"type":"json_object"}}' \
+            | head -c 800
+          echo ""
+
+      - name: Start Cloudflare quick tunnel + verify
+        run: |
+          nohup cloudflared tunnel --url http://127.0.0.1:11434 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          echo "Waiting for tunnel URL..."
+          TUNNEL_URL=""
+          for i in $(seq 1 45); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then break; fi
+            sleep 2
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "FAILED to get tunnel URL. cloudflared log:"
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+          echo "=================================================="
+          echo "TUNNEL_URL=$TUNNEL_URL"
+          echo ""
+          echo "Test from your machine:"
+          echo "  curl $TUNNEL_URL/api/tags"
+          echo "  curl -X POST https://tubelens-neon.vercel.app/api/v1/decide \\"
+          echo "    -H 'content-type: application/json' \\"
+          echo "    -d '{\"input\":\"Is this safe?\",\"options\":[\"allow\",\"block\"]}'"
+          echo "=================================================="
+          # Sanity check through the public URL (retry while DNS propagates).
+          for i in $(seq 1 20); do
+            if curl -sf "$TUNNEL_URL/api/tags" >/dev/null; then echo "tunnel ready"; break; fi
+            echo "tunnel not ready yet (try $i/20)..."
+            sleep 5
+          done
+          curl -sf "$TUNNEL_URL/api/tags" | head -c 500
+          echo ""
+          curl -sf "$TUNNEL_URL/v1/chat/completions" \
+            -H 'content-type: application/json' \
+            -d '{"model":"qwen3:0.6b","messages":[{"role":"user","content":"Reply with the single word: ok"}],"max_tokens":16,"temperature":0,"stream":false,"response_format":{"type":"json_object"}}' \
+            | head -c 800
+          echo ""
+          echo -n "$TUNNEL_URL" > "$GITHUB_WORKSPACE/tunnel-url.txt"
+          echo "Wrote tunnel URL to tunnel-url.txt artifact source"
+
+      - name: Upload tunnel URL
+        uses: actions/upload-artifact@v4
+        with:
+          name: decision-tunnel-url
+          path: tunnel-url.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Publish tunnel URL to production API (best-effort)
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        continue-on-error: true
+        run: |
+          if [ -z "$TUNNEL_UPDATE_TOKEN" ]; then
+            echo "TUNNEL_UPDATE_TOKEN secret not set; skipping API publish (artifact remains the fallback)."
+            exit 0
+          fi
+          TUNNEL_URL=$(cat "$GITHUB_WORKSPACE/tunnel-url.txt")
+          # `name` is required: the `decision` slot is independent from `t3`
+          # (remote-dev pairing) and `transcript` (tts-test helper).
+          curl -sf -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+            -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"name\": \"decision\", \"url\": \"$TUNNEL_URL\", \"runId\": \"${{ github.run_id }}\"}"
+          echo ""
+          echo "Published $TUNNEL_URL to the decision slot of the production API"
+
+      - name: Keep alive 30 min (cancel workflow to stop early)
+        run: sleep 1800

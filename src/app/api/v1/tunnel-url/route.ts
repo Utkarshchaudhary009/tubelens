@@ -22,10 +22,11 @@ export const runtime = "nodejs";
 const TUNNEL_BLOB_CACHE_MAX_AGE = 7 * 60 * 60;
 
 // Vercel Blob pointers for throwaway tunnel URLs (one blob per `name` slot:
-// `tunnel-url-t3.json`, `tunnel-url-transcript.json`). Reads go through the
-// shared lib helper (same read the /dev/t3 page uses directly — no HTTP
-// self-fetch); @vercel/blob `put` stays lazy so this module is importable
-// without Blob credentials (tests inject mock stores and never touch Blob).
+// `tunnel-url-t3.json`, `tunnel-url-transcript.json`, `tunnel-url-decision.json`).
+// Reads go through the shared lib helper (same read the /dev/t3 page uses
+// directly — no HTTP self-fetch); @vercel/blob `put` stays lazy so this module
+// is importable without Blob credentials (tests inject mock stores and never
+// touch Blob).
 const blobStore: TunnelStore = {
   read: (slot: TunnelSlot) => readTunnelRecord(slot),
   async write(slot: TunnelSlot, rec: TunnelRecord) {

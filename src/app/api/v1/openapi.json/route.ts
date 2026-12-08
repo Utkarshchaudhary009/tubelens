@@ -3,7 +3,7 @@ import { baseHeaders, CACHE_CONTROL, getRequestId } from "@/lib/envelope";
 
 export const runtime = "nodejs";
 
-// OpenAPI 3.1 full spec for Phase 10: documents all 38 shipped endpoints.
+// OpenAPI 3.1 full spec for Phase 10: documents all 40 shipped endpoints.
 // Exported as a pure builder so tests can validate it without HTTP.
 export function buildOpenApiDocument() {
   const envelopeRef = "#/components/schemas/Envelope";
@@ -1562,7 +1562,7 @@ export function buildOpenApiDocument() {
           operationId: "getTunnelUrl",
           summary: "Read a published throwaway tunnel URL",
           description:
-            "Public read of one named tunnel slot (?name=t3, ?name=transcript, or ?name=afterlife, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot's full /pair#token= pairing URL when fresh; /afterlife/* redirects to the afterlife slot's Antra API tunnel.",
+            "Public read of one named tunnel slot (?name=t3, ?name=transcript, ?name=decision, or ?name=afterlife, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot's full /pair#token= pairing URL when fresh; /afterlife/* redirects to the afterlife slot's Antra API tunnel.",
           parameters: [
             {
               name: "name",
@@ -1570,10 +1570,10 @@ export function buildOpenApiDocument() {
               required: true,
               schema: {
                 type: "string",
-                enum: ["t3", "transcript", "afterlife"],
+                enum: ["t3", "transcript", "decision", "afterlife"],
               },
               description:
-                "Tunnel slot: t3 (T3 remote-dev pairing URL), transcript (throwaway tts-test helper), or afterlife (Antra API helper fronted by /afterlife/*).",
+                "Tunnel slot: t3 (T3 remote-dev pairing URL), transcript (throwaway tts-test helper), decision (throwaway Qwen3-0.6B decision helper), or afterlife (Antra API helper fronted by /afterlife/*).",
             },
           ],
           responses: {
@@ -1608,7 +1608,7 @@ export function buildOpenApiDocument() {
                   properties: {
                     name: {
                       type: "string",
-                      enum: ["t3", "transcript", "afterlife"],
+                      enum: ["t3", "transcript", "decision", "afterlife"],
                     },
                     url: {
                       type: "string",
@@ -1638,6 +1638,137 @@ export function buildOpenApiDocument() {
             },
             429: rateLimitedResponse,
             502: degradedResponse,
+          },
+        },
+      },
+      "/decide": {
+        post: {
+          operationId: "postDecide",
+          summary: "Ask the lite decision model for a labeled decision",
+          description:
+            "Forwards one input plus an allowed option list to the ephemeral Qwen3-0.6B decision helper published on the `decision` tunnel slot (GitHub Actions + Cloudflare quick tunnel). Returns a decision constrained to `options`, an optional confidence, and a one-sentence reason. Private, no-store. When no run has published the slot, returns 503 decision_unavailable.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["input"],
+                  properties: {
+                    input: {
+                      type: "string",
+                      maxLength: 2000,
+                      example: "Is this video safe for a general audience?",
+                    },
+                    options: {
+                      type: "array",
+                      minItems: 1,
+                      maxItems: 20,
+                      items: { type: "string", maxLength: 40 },
+                      example: ["allow", "review", "block"],
+                    },
+                    context: { type: "string", maxLength: 500 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description:
+                "data is { decision, confidence, reason }; confidence is null when the model omitted it.",
+              content: {
+                "application/json": { schema: { $ref: envelopeRef } },
+              },
+            },
+            400: {
+              description:
+                "invalid_body, invalid_decision_input, or invalid_decision_options.",
+              content: { "application/json": { schema: { $ref: errorRef } } },
+            },
+            429: rateLimitedResponse,
+            502: degradedResponse,
+            503: {
+              description:
+                "decision_unavailable; no model URL is currently published for the decision slot.",
+              content: { "application/json": { schema: { $ref: errorRef } } },
+            },
+            504: timeoutResponse,
+          },
+        },
+      },
+      "/jev": {
+        post: {
+          operationId: "postJev",
+          summary: "Recommend the next 5 songs from 10 recently played songs",
+          description:
+            "Takes exactly 10 recently played songs, finds related song candidates with YouTube Music search, then ranks them. `provider: auto` (default) uses the same Qwen decision model/tunnel as /api/v1/decide when configured, otherwise OpenCode's free Jev System One model; `decision` forces the decision backend and `jev` forces Jev. Returns the top `limit` (default 5). Private, no-store.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["songs"],
+                  properties: {
+                    songs: {
+                      type: "array",
+                      minItems: 10,
+                      maxItems: 10,
+                      items: { type: "string", minLength: 1, maxLength: 200 },
+                      example: [
+                        "Karma Police - Radiohead",
+                        "No Surprises - Radiohead",
+                        "Weird Fishes - Radiohead",
+                        "Lucky - Radiohead",
+                        "Everything In Its Right Place - Radiohead",
+                        "Pyramid Song - Radiohead",
+                        "How to Disappear Completely - Radiohead",
+                        "Nude - Radiohead",
+                        "Fake Plastic Trees - Radiohead",
+                        "Street Spirit - Radiohead",
+                      ],
+                    },
+                    limit: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 10,
+                      default: 5,
+                    },
+                    provider: {
+                      type: "string",
+                      enum: ["auto", "decision", "jev"],
+                      default: "auto",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description:
+                "data is an array of { id, title, artists, score }. With provider=decision, items are in recommendation order and score is the model's confidence in each pick. With provider=jev, items are sorted by score descending and score is Jev's Noul probability (0..1).",
+              content: {
+                "application/json": { schema: { $ref: envelopeRef } },
+              },
+            },
+            400: {
+              description: "invalid_jev_body or invalid_body.",
+              content: { "application/json": { schema: { $ref: errorRef } } },
+            },
+            429: rateLimitedResponse,
+            502: {
+              description:
+                "recommend_no_candidates, decision_invalid_output, jev_invalid_output, jev_auth_error, or upstream_degraded.",
+              content: { "application/json": { schema: { $ref: errorRef } } },
+            },
+            503: {
+              description:
+                "decision_unavailable (provider=decision and no decision model is published) or jev_unavailable (OPENCODE_API_KEY missing / JEV_URL invalid).",
+              content: { "application/json": { schema: { $ref: errorRef } } },
+            },
+            504: timeoutResponse,
           },
         },
       },
