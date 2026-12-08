@@ -1,7 +1,5 @@
 from types import SimpleNamespace
 
-import pytest
-
 
 def test_post_suggest_accepts_one_natural_language_string(client, monkeypatch):
     from app.routers import suggest as suggest_router
@@ -28,32 +26,22 @@ def test_post_suggest_accepts_one_natural_language_string(client, monkeypatch):
                 title="After Hours",
                 description="A soft, atmospheric sequence.",
                 tracks=[
-                    SimpleNamespace(
-                        title="Space Song",
-                        artist="Beach House",
-                        reason="Dreamy atmosphere.",
-                        model_dump=lambda: {
-                            "title": "Space Song",
-                            "artist": "Beach House",
-                            "reason": "Dreamy atmosphere.",
-                        },
-                    ),
-                    SimpleNamespace(
-                        title="Myth",
-                        artist="Beach House",
-                        reason="Keeps the mood.",
-                        model_dump=lambda: {
-                            "title": "Myth",
-                            "artist": "Beach House",
-                            "reason": "Keeps the mood.",
-                        },
-                    ),
+                    SimpleNamespace(model_dump=lambda: {
+                        "title": "Space Song",
+                        "artist": "Beach House",
+                        "reason": "Dreamy atmosphere.",
+                    }),
+                    SimpleNamespace(model_dump=lambda: {
+                        "title": "Myth",
+                        "artist": "Beach House",
+                        "reason": "Keeps the mood.",
+                    }),
                 ],
             )
 
     monkeypatch.setattr(suggest_router, "_catalog_candidates", fake_candidates)
     monkeypatch.setattr(suggest_router, "KiloSuggestionClient", FakeClient)
-    response = client.post("/api/v1/suggest", json={"input": "dreamy night mix"})
+    response = client.post("/api/v1/suggest", json="dreamy night mix")
 
     assert response.status_code == 200
     body = response.json()
@@ -68,13 +56,13 @@ def test_post_suggest_accepts_one_natural_language_string(client, monkeypatch):
 
 
 def test_post_suggest_rejects_blank_input(client):
-    response = client.post("/api/v1/suggest", json={"input": "   "})
+    response = client.post("/api/v1/suggest", json="   ")
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "bad_request"
 
 
-def test_post_suggest_requires_input_string(client):
-    response = client.post("/api/v1/suggest", json={"prompt": "make a mix"})
+def test_post_suggest_requires_a_string(client):
+    response = client.post("/api/v1/suggest", json={"input": "indie rock"})
     assert response.status_code == 422
 
 
@@ -86,8 +74,11 @@ def test_post_suggest_returns_gateway_not_configured(client, monkeypatch):
         async def suggest(self, user_input, catalog):
             raise FeatureUnavailable("KILO_API_KEY is not configured")
 
-    monkeypatch.setattr(suggest_router, "_catalog_candidates", lambda query: [])
+    async def no_candidates(query):
+        return []
+
+    monkeypatch.setattr(suggest_router, "_catalog_candidates", no_candidates)
     monkeypatch.setattr(suggest_router, "KiloSuggestionClient", FakeClient)
-    response = client.post("/api/v1/suggest", json={"input": "indie rock"})
+    response = client.post("/api/v1/suggest", json="indie rock")
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "feature_unavailable"

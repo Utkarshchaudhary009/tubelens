@@ -133,10 +133,10 @@ does not guarantee that every input is re-encoded to 256 kbps.
 |---|---|---|
 | POST | `/api/v1/suggest` | Interpret one natural-language string and return an AI-curated song list or mix |
 
-Request body (the only user input is one string):
+Request body is one raw JSON string (no profile object or extra parameters):
 
 ```json
-{"input": "Make me a dreamy late-night mix with Radiohead, Beach House and similar artists"}
+"Make me a dreamy late-night mix with Radiohead, Beach House and similar artists"
 ```
 
 The AI chooses `mode: "songs"` for a recommendation list or `mode: "mix"`

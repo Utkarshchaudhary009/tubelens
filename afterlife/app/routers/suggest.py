@@ -5,14 +5,13 @@ import asyncio
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 
 from ..deps import rate_limit
 from ..engine import search_catalog
 from ..errors import BadRequest
 from ..kilo_suggest import KiloSuggestionClient
 from ..models import (
-    SuggestRequest,
     SuggestResponse,
     SuggestSeed,
     AISuggestResponse,
@@ -79,8 +78,8 @@ def _attach_catalog_matches(tracks: list[dict], candidates: list[dict]) -> list[
 
 
 @router.post("/suggest", response_model=AISuggestResponse)
-async def suggest_from_text(payload: SuggestRequest) -> AISuggestResponse:
-    user_input = payload.input.strip()
+async def suggest_from_text(user_input: str = Body(..., min_length=1, max_length=2000)) -> AISuggestResponse:
+    user_input = user_input.strip()
     if not user_input:
         raise BadRequest("input must not be blank")
     candidates = await _catalog_candidates(user_input)

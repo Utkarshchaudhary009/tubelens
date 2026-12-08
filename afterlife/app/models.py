@@ -202,10 +202,6 @@ class SuggestResponse(_Base):
     songs: list[SuggestSong] = Field(default_factory=list)
 
 
-class SuggestRequest(_Base):
-    input: str = Field(min_length=1, max_length=2000,
-                       description="Natural-language music request or listening preference")
-
 
 class AISuggestResponse(_Base):
     input: str
