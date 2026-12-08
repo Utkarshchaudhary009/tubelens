@@ -66,7 +66,7 @@ def test_post_suggest_requires_a_string(client):
     assert response.status_code == 422
 
 
-def test_post_suggest_returns_ollama_not_configured(client, monkeypatch):
+def test_post_suggest_returns_feature_unavailable(client, monkeypatch):
     from app.routers import suggest as suggest_router
     from app.errors import FeatureUnavailable
 
@@ -82,3 +82,22 @@ def test_post_suggest_returns_ollama_not_configured(client, monkeypatch):
     response = client.post("/api/v1/suggest", json="indie rock")
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "feature_unavailable"
+
+
+def test_ollama_response_json_is_extracted_and_validated():
+    from app.ollama_suggest import _parse_suggestion_text
+
+    result = _parse_suggestion_text('Here is your mix:\n```json\n'
+        '{"mode":"mix","title":"Night Drive","description":"Dreamy","tracks":'
+        '[{"title":"Space Song","artist":"Beach House","reason":"Atmosphere"}]}'
+        '\n```')
+    assert result.mode == "mix"
+    assert result.tracks[0].title == "Space Song"
+
+
+def test_ollama_response_rejects_invalid_json():
+    import pytest
+    from app.ollama_suggest import _parse_suggestion_text
+
+    with pytest.raises(ValueError):
+        _parse_suggestion_text("I cannot create a playlist.")
