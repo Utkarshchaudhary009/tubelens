@@ -1,9 +1,8 @@
-# remote-t3-watchdog — safety net that keeps one remote-t3 session alive.
+# remote-t3-watchdog — event-driven restart plus a scheduled safety net.
 #
-# Runs every 5 min: if no remote-t3 run is in_progress/queued, dispatches a
-# fresh one on main. Chained remote-t3 runs normally cover this themselves
-# (each run self-chains at the end), so this only fires when a chain dies
-# early (failed save step, expired PAT, workflow re-enabled after a stop).
+# On every remote-t3 completion, and every 5 min as a fallback, check for an
+# active OR concurrency-pending remote-t3 run. Dispatch only when none exists.
+# The primary restart path is the remote-t3 workflow's PAT-backed self-chain.
 #
 # Needs the PAT secret (repo PAT with Actions read/write — same convention
 # as remote-t3 and unit-test.yml): GITHUB_TOKEN cannot dispatch workflows,
@@ -12,8 +11,11 @@
 name: remote-t3-watchdog
 
 on:
+  workflow_run:
+    workflows: ["remote-t3"]
+    types: [completed]
   schedule:
-    # GitHub Actions minimum scheduled interval is 5 minutes.
+    # Fallback in case a completion event or self-chain is missed.
     - cron: "*/5 * * * *"
   workflow_dispatch:
 
@@ -39,7 +41,7 @@ jobs:
             echo "PAT secret not set; skipping watchdog (fail-open)."
             exit 0
           fi
-          LIVE="$(gh run list --workflow remote-t3.yml -R "${{ github.repository }}" --limit 10 --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length' || echo ERROR)"
+          LIVE="$(gh run list --workflow remote-t3.yml -R "${{ github.repository }}" --limit 20 --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length' || echo ERROR)"
           if [ -z "$LIVE" ] || [ "$LIVE" = "ERROR" ]; then
             echo "remote-t3 status unknown; skipping dispatch (fail-open)."
             exit 0
