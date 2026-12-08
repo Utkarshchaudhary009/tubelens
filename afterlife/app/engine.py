@@ -316,7 +316,29 @@ def resolve_metadata(url: str, *, fetch_lyrics: Optional[bool] = None,
     }
 
 
+def download_by_url(url: str, *, fetch_lyrics: Optional[bool] = None,
+                    enrich_album_data: Optional[bool] = None) -> list[dict]:
+    require_feature("metadata")
+    url = (url or "").strip()
+    if not url:
+        raise BadRequest("url is required")
+    service = get_service()
+    options_mod = _import("antra.core.service")
+    options = options_mod.RuntimeOptions(
+        fetch_lyrics=fetch_lyrics, enrich_album_data=enrich_album_data)
+    tracks = _call("metadata resolve", service.fetch_playlist_tracks, url, options=options)
+    if not tracks:
+        raise BadRequest("no tracks resolved from url")
+    results = _call("download", service.download_tracks, tracks, options=options)
 def lookup_availability(url: str) -> dict:
+    require_feature("availability")
+    url = (url or "").strip()
+    if not url:
+        raise BadRequest("url is required")
+    mod = _import("antra.core.availability")
+    cfg = get_config()
+    info = _call("availability", mod.lookup_album_availability, url, cfg)
+    return _jsonable(info or {})
     require_feature("availability")
     url = (url or "").strip()
     if not url:
