@@ -330,6 +330,12 @@ def download_by_url(url: str, *, fetch_lyrics: Optional[bool] = None,
     if not tracks:
         raise BadRequest("no tracks resolved from url")
     results = _call("download", service.download_tracks, tracks, options=options)
+    out = []
+    for r in (results or []):
+        out.append(_jsonable(r))
+    return out
+
+
 def lookup_availability(url: str) -> dict:
     require_feature("availability")
     url = (url or "").strip()
