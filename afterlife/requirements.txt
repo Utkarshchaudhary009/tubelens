@@ -11,5 +11,5 @@ python-multipart>=0.0.9
 # Pin the alpha to the same v1 API as the CLI version used in CI.
 opencode-ai==0.1.0a36
 
-# Vercel AI SDK for Python + its OpenAI-compatible provider adapter (Kilo Gateway).
+# Vercel AI SDK for Python + OpenAI-compatible adapter for Ollama's /v1 API.
 ai[openai]>=0.1.0
