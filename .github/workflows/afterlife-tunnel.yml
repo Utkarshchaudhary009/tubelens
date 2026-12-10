@@ -21,6 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
+  actions: write
   contents: read
 
 jobs:
@@ -208,6 +209,7 @@ jobs:
       - name: Publish + keep alive (replaces the previous session)
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           OPENCODE_CONFIG: /tmp/opencode-afterlife.json
         run: |
           TUNNEL_URL="${{ steps.tunnel.outputs.tunnel }}"
@@ -255,7 +257,7 @@ jobs:
 
           DEAD=0
           for i in $(seq 1 10); do
-            sleep 1740
+            sleep 1770
             ensure_opencode || true
             if curl -sf "http://127.0.0.1:$LOCAL_PORT/health" >/dev/null \
               && curl -sf "$TUNNEL_URL/health" >/dev/null; then
@@ -271,4 +273,6 @@ jobs:
               fi
             fi
           done
-          echo "Keep-alive window done; the tunnel will expire when the job ends."
+          echo "4h55m keep-alive window complete; dispatching the next AfterLife tunnel run."
+          gh workflow run afterlife-tunnel.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "Next AfterLife tunnel run dispatched; concurrency will replace this run."
