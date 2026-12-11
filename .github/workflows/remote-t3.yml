@@ -35,24 +35,29 @@
 # {tunnel_host, environment_id, minted_at} and scrubbed ~/.t3 snapshots
 # (keys matching token/auth/secret/password/etc. removed before persisting)
 # into cache key t3-work-<run_number> AND the t3-state artifact (7d), plus
-# the whole ~/.t3/userdata/state.sqlite snapshotted via `.backup` and
-# encrypted with the tunnel bearer (TUNNEL_UPDATE_TOKEN) as the openssl
-# passphrase -> state.sqlite.enc in the private t3-sqlite-enc artifact (1d)
-# AND the t3-sqlite-<run_number> cache (restore-key prefix t3-sqlite-, so
-# chain gaps past the 1d artifact retention still find a backup). The
-# next chained run RESTORES that cache at job start (exact key
-# t3-work-<prev run> via the t3-work- restore-key prefix), `git apply
-# work.patch || true`, copies the snapshots back to ~/.t3 (best-effort),
-# and decrypts state.sqlite.enc back to ~/.t3/userdata/state.sqlite
-# (best-effort, before `t3 serve`) so auth_sessions carry forward.
-# Artifact fallback: download t3-state and `git apply work.patch` by hand.
-# NEVER persisted in plaintext: userdata/secrets/*, state.sqlite-wal/-shm,
-# userdata/logs/. The only sqlite copy that leaves the runner is the
-# encrypted state.sqlite.enc (never the raw DB).
+# the whole ~/.t3/userdata/statev2.sqlite AND the legacy state.sqlite
+# snapshotted via `.backup` and encrypted with the tunnel bearer
+# (TUNNEL_UPDATE_TOKEN) as the openssl passphrase ->
+# statev2.sqlite.enc + state.sqlite.enc in the private t3-sqlite-enc
+# artifact (1d) AND the t3-sqlite-<run_number> cache (restore-key prefix
+# t3-sqlite-, so chain gaps past the 1d artifact retention still find a
+# backup). T3 >= 0.1.x uses statev2.sqlite as its live DB and only imports
+# state.sqlite on first boot when statev2 is missing — so statev2 MUST be
+# carried forward or every new runner re-imports the stale V1 snapshot and
+# silently drops projects/threads/folders added in later runs. The next
+# chained run RESTORES that cache at job start (exact key t3-work-<prev
+# run> via the t3-work- restore-key prefix), `git apply work.patch ||
+# true`, copies the snapshots back to ~/.t3 (best-effort), and decrypts
+# both .enc files back to ~/.t3/userdata/ (best-effort, before `t3 serve`)
+# so auth_sessions and data carry forward. Artifact fallback: download
+# t3-state and `git apply work.patch` by hand. NEVER persisted in
+# plaintext: userdata/secrets/*, *-wal/-shm, userdata/logs/. The only
+# sqlite copies that leave the runner are the encrypted *.sqlite.enc
+# files (never the raw DBs).
 #
 # SQLITE ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer doubles as the
 # openssl passphrase (no second secret to manage). Rotating
-# TUNNEL_UPDATE_TOKEN invalidates older state.sqlite.enc backups (decrypt
+# TUNNEL_UPDATE_TOKEN invalidates older *.sqlite.enc backups (decrypt
 # just fails fail-open -> fresh identity), which is safe. Short-lived
 # pairing tokens (~5min) are still re-minted fresh every run and are never
 # relied upon from the restored DB — only the 30d auth_sessions carry over.
@@ -165,7 +170,8 @@ jobs:
       # run's own pid/ports. t3-runtime.json is debug/history for chained
       # runs — logged when present. NEVER restores plaintext secrets, raw
       # sqlite (-wal/-shm), or logs — the only sqlite carried over is the
-      # encrypted state.sqlite.enc backup (see the restore step below).
+      # encrypted statev2.sqlite.enc + state.sqlite.enc backups (see the
+      # restore step below).
       - name: Restore t3 runtime files
         run: |
           mkdir -p ~/.t3/userdata ~/.t3/caches || true
@@ -175,15 +181,17 @@ jobs:
           cat "$GITHUB_WORKSPACE/t3-runtime.json" 2>/dev/null || echo "No prior t3-runtime.json."
           echo "t3 runtime files restored (best-effort)."
 
-      # Best-effort restore of the previous run's encrypted sqlite backup
+      # Best-effort restore of the previous run's encrypted sqlite backups
       # via cache (exact key t3-sqlite-<this run> misses; the t3-sqlite-
       # prefix then matches the newest prior run). Fail-open: a miss just
       # means the artifact step below may still supply the backup. Only the
-      # encrypted state.sqlite.enc ever enters the cache — never plaintext.
+      # encrypted *.sqlite.enc files ever enter the cache — never plaintext.
       - name: Restore encrypted sqlite (cache)
         uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
+          path: |
+            ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
+            ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
           key: t3-sqlite-${{ github.run_number }}
           restore-keys: |
             t3-sqlite-
@@ -200,10 +208,15 @@ jobs:
           PAT_TOKEN: ${{ secrets.PAT }}
           FALLBACK_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/.sqlite-restore" || true
-          ENC="$GITHUB_WORKSPACE/.sqlite-restore/state.sqlite.enc"
-          if [ -s "$ENC" ]; then
-            echo "Cache already supplied state.sqlite.enc; skipping artifact download."
+          DIR="$GITHUB_WORKSPACE/.sqlite-restore"
+          mkdir -p "$DIR" || true
+          # statev2.sqlite is T3's live DB, so only its presence means the
+          # cache actually carried current state. A cache that has only the
+          # legacy state.sqlite.enc (e.g. from a pre-statev2 run, or a save
+          # that missed v2) must still fall through to the artifact, which
+          # may hold a newer/complete pair.
+          if [ -s "$DIR/statev2.sqlite.enc" ]; then
+            echo "Cache already supplied statev2.sqlite.enc; skipping artifact download."
             exit 0
           fi
           if [ -n "$PAT_TOKEN" ]; then
@@ -222,21 +235,24 @@ jobs:
             if [ "$ID" = "$ME" ]; then
               continue
             fi
-            if gh run download "$ID" -n t3-sqlite-enc -D "$GITHUB_WORKSPACE/.sqlite-restore" 2>/dev/null && [ -s "$ENC" ]; then
+            if gh run download "$ID" -n t3-sqlite-enc -D "$DIR" 2>/dev/null \
+              && { [ -s "$DIR/statev2.sqlite.enc" ] || [ -s "$DIR/state.sqlite.enc" ]; }; then
               echo "Downloaded t3-sqlite-enc from prior run $ID."
-              chmod 600 "$ENC" || true
+              chmod 600 "$DIR"/*.sqlite.enc 2>/dev/null || true
               exit 0
             fi
           done
           echo "No prior t3-sqlite-enc artifact found; starting with fresh identity (fail-open)."
           exit 0
 
-      # Decrypt state.sqlite.enc (passphrase = TUNNEL_UPDATE_TOKEN) back to
-      # ~/.t3/userdata/state.sqlite BEFORE `t3 serve` starts. Fail-open:
-      # missing token/artifact, corrupt backup, or decrypt failure just
-      # means a fresh identity — always `exit 0`. openssl only (-pass env:
-      # keeps the passphrase out of ps/logs); no gpg path.
-      - name: Restore encrypted sqlite
+      # Decrypt statev2.sqlite.enc + state.sqlite.enc (passphrase =
+      # TUNNEL_UPDATE_TOKEN) back to ~/.t3/userdata/ BEFORE `t3 serve`
+      # starts. statev2 is T3's live DB; state.sqlite is only the legacy
+      # import source for a first boot. Fail-open per file: missing
+      # token/artifact, corrupt backup, or decrypt failure just means a
+      # fresh identity — always `exit 0`. openssl only (-pass env: keeps
+      # the passphrase out of ps/logs); no gpg path.
+      - name: Restore encrypted sqlite (statev2 + state.sqlite)
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: |
@@ -244,43 +260,58 @@ jobs:
             echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
           fi
           umask 077
-          ENC="$GITHUB_WORKSPACE/.sqlite-restore/state.sqlite.enc"
           if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
             echo "TUNNEL_UPDATE_TOKEN not set; skipping sqlite restore (fresh identity, fail-open)."
-            exit 0
-          fi
-          if [ ! -s "$ENC" ]; then
-            echo "No encrypted sqlite backup found; starting with fresh identity."
             exit 0
           fi
           if ! command -v openssl >/dev/null 2>&1; then
             echo "openssl missing; skipping sqlite restore (fresh identity, fail-open)."
             exit 0
           fi
-          rm -f /tmp/state.sqlite.dec
-          if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$ENC" -out /tmp/state.sqlite.dec 2>/dev/null || [ ! -s /tmp/state.sqlite.dec ]; then
-            echo "sqlite decrypt failed (wrong token or corrupt backup); starting with fresh identity."
-            rm -f /tmp/state.sqlite.dec
-            exit 0
-          fi
-          echo "Decrypted sqlite backup with openssl."
-          if [ "$(head -c 16 /tmp/state.sqlite.dec 2>/dev/null)" != "SQLite format 3" ]; then
-            echo "Decrypted file is not a sqlite DB; discarding (fresh identity)."
-            rm -f /tmp/state.sqlite.dec
-            exit 0
-          fi
           mkdir -p ~/.t3/userdata || true
-          cp /tmp/state.sqlite.dec ~/.t3/userdata/state.sqlite
-          rm -f ~/.t3/userdata/state.sqlite-wal ~/.t3/userdata/state.sqlite-shm /tmp/state.sqlite.dec
-          chmod 600 ~/.t3/userdata/state.sqlite
-          echo "Restored encrypted sqlite backup to ~/.t3/userdata/state.sqlite."
+          RESTORED=0
+          for NAME in statev2.sqlite state.sqlite; do
+            ENC="$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc"
+            if [ ! -s "$ENC" ]; then
+              echo "No $NAME.enc backup; skipping."
+              continue
+            fi
+            TMP="/tmp/$NAME.dec"
+            rm -f "$TMP"
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$ENC" -out "$TMP" 2>/dev/null || [ ! -s "$TMP" ]; then
+              echo "$NAME.enc decrypt failed (wrong token or corrupt backup); skipping."
+              rm -f "$TMP"
+              continue
+            fi
+            if [ "$(head -c 16 "$TMP" 2>/dev/null)" != "SQLite format 3" ]; then
+              echo "$NAME.enc decrypted to a non-sqlite file; discarding."
+              rm -f "$TMP"
+              continue
+            fi
+            cp "$TMP" "$HOME/.t3/userdata/$NAME"
+            rm -f "$HOME/.t3/userdata/$NAME-wal" "$HOME/.t3/userdata/$NAME-shm" "$TMP"
+            chmod 600 "$HOME/.t3/userdata/$NAME"
+            echo "Restored encrypted sqlite backup to ~/.t3/userdata/$NAME."
+            RESTORED=1
+          done
+          if [ "$RESTORED" = "0" ]; then
+            echo "No encrypted sqlite backup restored; starting with fresh identity."
+          fi
+          # Visibility for future data-loss reports: statev2 is the live DB.
+          # If only state.sqlite exists here, T3 will import the frozen
+          # legacy snapshot and every project/thread added after the v2
+          # migration is silently absent.
+          ls -l "$HOME/.t3/userdata/statev2.sqlite" "$HOME/.t3/userdata/state.sqlite" 2>/dev/null || true
+          if [ ! -s "$HOME/.t3/userdata/statev2.sqlite" ]; then
+            echo "::warning::No statev2.sqlite restored; T3 will re-import legacy state.sqlite and recent projects/threads will be missing."
+          fi
 
       # Best-effort recreate of t3 worktrees from the origin
       # backup/t3code/* branches saved by prior runs. Fail-open: missing
       # branches, fetch failures, or `git worktree add` errors just mean
       # empty-dir fallback / no worktrees — always `exit 0`. Runs before
       # `t3 serve` so the restored absolute paths
-      # (~/.t3/worktrees/tubelens/t3code-<ID>) match what state.sqlite
+      # (~/.t3/worktrees/tubelens/t3code-<ID>) match what statev2.sqlite
       # recorded in `worktree_path`.
       - name: Restore t3 worktrees from backup branches
         run: |
@@ -674,12 +705,12 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!.sqlite-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
-          # fail-open). NEVER copy userdata/secrets/*, plaintext state.sqlite*
-          # (-wal/-shm), or userdata/logs/ — the only sqlite copy that leaves
-          # the runner is the encrypted state.sqlite.enc (separate step).
+          # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
+          # (-wal/-shm), or userdata/logs/ — the only sqlite copies that leave
+          # the runner are the encrypted *.sqlite.enc files (separate step).
           # below are scrubbed of sensitive keys (token/auth/secret/password
           # and friends) before they reach the cache/artifact (see python).
           ENVIRONMENT_ID="$(cat ~/.t3/userdata/environment-id 2>/dev/null || true)"
@@ -778,7 +809,7 @@ jobs:
 
       # Best-effort backup of t3 worktrees so the next chained run can
       # recreate the exact ~/.t3/worktrees/tubelens/t3code-* paths that
-      # state.sqlite references in `worktree_path`. Uncommitted
+      # statev2.sqlite references in `worktree_path`. Uncommitted
       # (staged/unstaged/untracked-but-unignored) changes are snapshotted
       # into a machine-only backup commit first, because `git push`
       # transfers only HEAD. Gitignored files (build output, regenerable)
@@ -855,15 +886,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Snapshot the WHOLE sqlite DB via `.backup` to a temp file — never the
-      # live file: `t3 serve` keeps writing, so checkpoint + raw-copy risks a
-      # torn DB — then encrypt the snapshot with the tunnel bearer as the
-      # openssl passphrase (-pass env: keeps it out of ps/logs; openssl
-      # only, no gpg). Fail-open: missing token/tooling or encrypt failure
-      # just skips the backup (fresh identity next run). Only
-      # state.sqlite.enc leaves the runner — never the plaintext DB,
+      # Snapshot the WHOLE sqlite DBs (statev2.sqlite = T3's live DB,
+      # state.sqlite = legacy import source) via `.backup` to temp files —
+      # never the live files: `t3 serve` keeps writing, so checkpoint +
+      # raw-copy risks a torn DB — then encrypt each snapshot with the
+      # tunnel bearer as the openssl passphrase (-pass env: keeps it out of
+      # ps/logs; openssl only, no gpg). Fail-open: missing token/tooling or
+      # encrypt failure just skips that DB's backup (fresh identity next
+      # run). Only *.sqlite.enc leaves the runner — never the plaintext DBs,
       # -wal/-shm, or userdata/secrets/*.
-      - name: Save encrypted sqlite
+      - name: Save encrypted sqlite (statev2 + state.sqlite)
         id: sqlite_enc
         if: always()
         env:
@@ -877,24 +909,27 @@ jobs:
             echo "TUNNEL_UPDATE_TOKEN not set; skipping encrypted sqlite backup (fail-open)."
             exit 0
           fi
-          DB="$HOME/.t3/userdata/state.sqlite"
-          OUT="$GITHUB_WORKSPACE/state.sqlite.enc"
-          if [ ! -s "$DB" ]; then
-            echo "No state.sqlite to back up; skipping."
-            exit 0
-          fi
           if ! command -v openssl >/dev/null 2>&1; then
             echo "openssl missing; skipping encrypted sqlite backup (fail-open)."
             exit 0
           fi
-          TMP="$(mktemp /tmp/state-sqlite-backup-XXXXXX.sqlite 2>/dev/null || echo /tmp/state-sqlite-backup.sqlite)"
-          rm -f "$TMP"
-          if command -v sqlite3 >/dev/null 2>&1; then
-            sqlite3 "$DB" ".backup main '$TMP'" 2>/dev/null \
-              || echo "sqlite3 .backup failed; trying python fallback (fail-open)."
-          fi
-          if [ ! -s "$TMP" ] && command -v python3 >/dev/null 2>&1; then
-            python3 - "$DB" "$TMP" <<'EOF' 2>/dev/null || echo "python sqlite backup failed (fail-open)."
+          mkdir -p "$GITHUB_WORKSPACE/.sqlite-restore" || true
+          HAVE=0
+          for NAME in statev2.sqlite state.sqlite; do
+            DB="$HOME/.t3/userdata/$NAME"
+            OUT="$GITHUB_WORKSPACE/$NAME.enc"
+            if [ ! -s "$DB" ]; then
+              echo "No $NAME to back up; skipping."
+              continue
+            fi
+            TMP="$(mktemp "/tmp/$NAME-backup-XXXXXX" 2>/dev/null || echo "/tmp/$NAME-backup")"
+            rm -f "$TMP"
+            if command -v sqlite3 >/dev/null 2>&1; then
+              sqlite3 "$DB" ".backup main '$TMP'" 2>/dev/null \
+                || echo "sqlite3 .backup failed for $NAME; trying python fallback (fail-open)."
+            fi
+            if [ ! -s "$TMP" ] && command -v python3 >/dev/null 2>&1; then
+              python3 - "$DB" "$TMP" <<'EOF' 2>/dev/null || echo "python sqlite backup failed for $NAME (fail-open)."
           import sqlite3, sys
           src = sqlite3.connect(sys.argv[1])
           dst = sqlite3.connect(sys.argv[2])
@@ -903,52 +938,59 @@ jobs:
           src.close()
           dst.close()
           EOF
-          fi
-          if [ ! -s "$TMP" ]; then
-            echo "Could not snapshot sqlite DB; skipping backup (fail-open)."
+            fi
+            if [ ! -s "$TMP" ]; then
+              echo "Could not snapshot $NAME; skipping backup (fail-open)."
+              rm -f "$TMP"
+              continue
+            fi
+            rm -f "$OUT"
+            if openssl enc -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$TMP" -out "$OUT" 2>/dev/null && [ -s "$OUT" ]; then
+              echo "Encrypted $NAME backup with openssl."
+            else
+              echo "$NAME encrypt failed; skipping backup (fail-open)."
+              rm -f "$OUT" "$TMP"
+              continue
+            fi
             rm -f "$TMP"
-            exit 0
+            chmod 600 "$OUT"
+            ls -l "$OUT"
+            # Mirror to the cache path (actions/cache keys on path, so restore
+            # and save must use the same one). Fail-open: copy failure just
+            # means the cache save below has nothing to store for this file.
+            cp "$OUT" "$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc" 2>/dev/null \
+              || echo "cache-path copy failed for $NAME; artifact backup still uploaded (fail-open)."
+            chmod 600 "$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc" 2>/dev/null || true
+            HAVE=1
+          done
+          if [ "$HAVE" = "1" ]; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
           fi
-          rm -f "$OUT"
-          if openssl enc -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$TMP" -out "$OUT" 2>/dev/null && [ -s "$OUT" ]; then
-            echo "Encrypted sqlite backup with openssl."
-          else
-            echo "sqlite encrypt failed; skipping backup (fail-open)."
-            rm -f "$OUT" "$TMP"
-            exit 0
-          fi
-          rm -f "$TMP"
-          chmod 600 "$OUT"
-          ls -l "$OUT"
-          # Mirror to the cache path (actions/cache keys on path, so restore
-          # and save must use the same one). Fail-open: copy failure just
-          # means the cache save below has nothing to store.
-          mkdir -p "$GITHUB_WORKSPACE/.sqlite-restore" || true
-          cp "$OUT" "$GITHUB_WORKSPACE/.sqlite-restore/state.sqlite.enc" 2>/dev/null \
-            || echo "cache-path copy failed; artifact backup still uploaded (fail-open)."
-          chmod 600 "$GITHUB_WORKSPACE/.sqlite-restore/state.sqlite.enc" 2>/dev/null || true
-          echo "have=1" >> "$GITHUB_OUTPUT"
 
       - name: Upload encrypted sqlite (private)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: t3-sqlite-enc
-          path: state.sqlite.enc
+          path: |
+            statev2.sqlite.enc
+            state.sqlite.enc
           if-no-files-found: warn
           retention-days: 1
 
-      # Cache copy of the encrypted backup so a >1d chain gap still finds a
+      # Cache copy of the encrypted backups so a >1d chain gap still finds a
       # backup via the t3-sqlite- restore-key prefix (the artifact above is
-      # only 1d). Same path the restore step reads
-      # (.sqlite-restore/state.sqlite.enc) — cache keys on path, so a
-      # mismatch would never hit. Runs only when the save step actually
-      # produced state.sqlite.enc (missing paths would fail the save).
+      # only 1d). Same paths the restore step reads
+      # (.sqlite-restore/*.sqlite.enc) — cache keys on path, so a mismatch
+      # would never hit. Runs only when the save step actually produced at
+      # least one *.sqlite.enc (missing paths would fail the save).
       - name: Save encrypted sqlite to cache
         if: always() && steps.sqlite_enc.outputs.have == '1'
         uses: actions/cache/save@v4
         with:
-          path: ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
+          path: |
+            ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
+            ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
           key: t3-sqlite-${{ github.run_number }}
 
       # Start the next session only when this run passed the duplicate guard.
