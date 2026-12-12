@@ -1,0 +1,21 @@
+services:
+  pybookapi:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      BOOKAPI_ENABLE_LIBGEN: "0"
+      BOOKAPI_DISABLE_SOURCES: ""
+      WEB_CONCURRENCY: "4"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped

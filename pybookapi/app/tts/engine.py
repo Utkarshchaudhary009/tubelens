@@ -1,0 +1,493 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import httpx
+import numpy as np
+
+from ..config import settings
+from .audio import (
+    SAMPLE_RATE,
+    WordTiming,
+    crossfade_pcm,
+    encode_audio,
+    estimate_word_timings,
+    normalize_pcm,
+)
+from .cache import SegmentCache
+from .text_pipeline import ScriptStore, WordSpan, normalize_text, tokenize_words
+from .voices import (
+    CANONICAL_VOICE_IDS,
+    VoiceInfo,
+    build_voice_catalog,
+    voice_info_from_id,
+)
+
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+_ES_HINTS = re.compile(r"[ñáéíóúü¿¡]|\b(?:el|la|los|las|que|con|por|para|una)\b", re.IGNORECASE)
+_FR_HINTS = re.compile(r"[àâçéèêëîïôùûüÿœ]|\b(?:le|la|les|des|est|dans|avec|pour|une)\b", re.IGNORECASE)
+_IT_HINTS = re.compile(r"[àèéìíîòóùú]|\b(?:il|lo|la|che|con|per|una|sono|nella)\b", re.IGNORECASE)
+_PT_HINTS = re.compile(r"[ãõçáéíóúâêô]|\b(?:não|com|para|uma|que|dos|das|pela)\b", re.IGNORECASE)
+
+_LANG_ALIASES: dict[str, str] = {
+    "en": "en-us",
+    "eng": "en-us",
+    "english": "en-us",
+    "en_us": "en-us",
+    "en-us": "en-us",
+    "en_gb": "en-gb",
+    "en-gb": "en-gb",
+    "es": "es",
+    "spa": "es",
+    "spanish": "es",
+    "fr": "fr-fr",
+    "fra": "fr-fr",
+    "fre": "fr-fr",
+    "fr-fr": "fr-fr",
+    "french": "fr-fr",
+    "hi": "hi",
+    "hin": "hi",
+    "hindi": "hi",
+    "it": "it",
+    "ita": "it",
+    "italian": "it",
+    "ja": "ja",
+    "jpn": "ja",
+    "japanese": "ja",
+    "pt": "pt-br",
+    "por": "pt-br",
+    "pt-br": "pt-br",
+    "portuguese": "pt-br",
+    "zh": "cmn",
+    "zho": "cmn",
+    "cmn": "cmn",
+    "chinese": "cmn",
+    "mandarin": "cmn",
+}
+
+
+@dataclass(slots=True)
+class SynthesizedAudio:
+    audio_bytes: bytes
+    content_type: str
+    duration_ms: int
+    sample_rate: int
+    voice: str
+    lang: str
+    fmt: str
+    timings: list[WordTiming]
+    pcm: np.ndarray
+    cache_hit: bool = False
+
+
+class TTSBackend(Protocol):
+    @property
+    def ready(self) -> bool: ...
+
+    def available_voice_ids(self) -> list[str]: ...
+
+    async def ensure_ready(self) -> None: ...
+
+    async def synthesize_pcm(
+        self,
+        text: str,
+        *,
+        voice: str,
+        speed: float,
+        lang: str,
+    ) -> tuple[np.ndarray, int]: ...
+
+
+class KokoroOnnxBackend:
+    """Thread-safe Kokoro ONNX v1.0 synthesis backend for CPU runners."""
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path | None = None,
+        voices_path: str | Path | None = None,
+        threads: int | None = None,
+        max_concurrency: int | None = None,
+        auto_download: bool | None = None,
+    ) -> None:
+        self.model_path = Path(model_path or settings.tts_model_path)
+        self.voices_path = Path(voices_path or settings.tts_voices_path)
+        self.threads = max(1, threads or settings.tts_threads)
+        self.auto_download = (
+            settings.tts_auto_download if auto_download is None else auto_download
+        )
+        self._semaphore = asyncio.Semaphore(max(1, max_concurrency or settings.tts_max_concurrency))
+        self._init_lock = asyncio.Lock()
+        self._kokoro: Any = None
+        self._voice_ids: list[str] = []
+
+    @property
+    def ready(self) -> bool:
+        return self._kokoro is not None
+
+    def available_voice_ids(self) -> list[str]:
+        if self._voice_ids:
+            return list(self._voice_ids)
+        return list(CANONICAL_VOICE_IDS)
+
+    async def _download_file(self, url: str, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        timeout = httpx.Timeout(120.0, connect=15.0)
+        async with (
+            httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client,
+            client.stream("GET", url) as resp,
+        ):
+            resp.raise_for_status()
+            with tmp.open("wb") as fh:
+                async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                    fh.write(chunk)
+        os.replace(tmp, dest)
+
+    async def ensure_ready(self) -> None:
+        if self._kokoro is not None:
+            return
+        async with self._init_lock:
+            if self._kokoro is not None:
+                return
+            if not self.model_path.is_file():
+                if not self.auto_download:
+                    raise FileNotFoundError(f"Kokoro ONNX model not found: {self.model_path}")
+                await self._download_file(settings.tts_model_url, self.model_path)
+            if not self.voices_path.is_file():
+                if not self.auto_download:
+                    raise FileNotFoundError(f"Kokoro voices file not found: {self.voices_path}")
+                await self._download_file(settings.tts_voices_url, self.voices_path)
+
+            os.environ.setdefault("OMP_NUM_THREADS", str(self.threads))
+            from kokoro_onnx import Kokoro
+
+            kokoro = await asyncio.to_thread(
+                Kokoro, str(self.model_path), str(self.voices_path)
+            )
+            self._voice_ids = sorted(kokoro.get_voices())
+            self._kokoro = kokoro
+
+    async def synthesize_pcm(
+        self,
+        text: str,
+        *,
+        voice: str,
+        speed: float,
+        lang: str,
+    ) -> tuple[np.ndarray, int]:
+        await self.ensure_ready()
+        if voice not in self._voice_ids:
+            raise ValueError(f"unknown voice {voice!r}")
+        async with self._semaphore:
+            audio, sr = await asyncio.to_thread(
+                self._kokoro.create,
+                text,
+                voice=voice,
+                speed=speed,
+                lang=lang,
+                trim=True,
+            )
+        return normalize_pcm(audio), int(sr)
+
+
+def resolve_lang(voice_id: str, text: str, requested_lang: str = "auto") -> str:
+    """Resolve an espeak-ng language code for Kokoro from request, script, and voice."""
+    req = (requested_lang or "auto").strip().lower()
+    if req and req != "auto":
+        return _LANG_ALIASES.get(req, req)
+
+    if _KANA_RE.search(text):
+        return "ja"
+    if _CJK_RE.search(text):
+        return "ja" if voice_id[:2].lower() in {"jf", "jm"} else "cmn"
+    if _DEVANAGARI_RE.search(text):
+        return "hi"
+
+    prefix = voice_id[:2].lower()
+    if prefix in {"bf", "bm"}:
+        return "en-gb"
+    if prefix in {"ef", "em"} and _ES_HINTS.search(text):
+        return "es"
+    if prefix in {"ff", "fm"} and _FR_HINTS.search(text):
+        return "fr-fr"
+    if prefix in {"if", "im"} and _IT_HINTS.search(text):
+        return "it"
+    if prefix in {"pf", "pm"} and _PT_HINTS.search(text):
+        return "pt-br"
+    return "en-us"
+
+
+class TTSService:
+    """High-level Kokoro TTS service with voice catalog, caching, and mid-sentence switching."""
+
+    def __init__(
+        self,
+        backend: TTSBackend | None = None,
+        *,
+        cache: SegmentCache[SynthesizedAudio] | None = None,
+        scripts: ScriptStore | None = None,
+        default_voice: str | None = None,
+    ) -> None:
+        self.backend: TTSBackend = backend or KokoroOnnxBackend()
+        self.cache: SegmentCache[SynthesizedAudio] = cache or SegmentCache(
+            max_entries=settings.tts_cache_max_entries,
+            max_bytes=settings.tts_cache_max_bytes,
+        )
+        self.scripts = scripts or ScriptStore()
+        self.default_voice = default_voice or settings.tts_default_voice
+
+    @property
+    def ready(self) -> bool:
+        return self.backend.ready
+
+    def voices(
+        self,
+        *,
+        lang: str | None = None,
+        gender: str | None = None,
+        q: str | None = None,
+    ) -> list[VoiceInfo]:
+        catalog = build_voice_catalog(self.backend.available_voice_ids())
+        if lang:
+            lang_q = _LANG_ALIASES.get(lang.strip().lower(), lang.strip().lower())
+            catalog = [
+                v
+                for v in catalog
+                if v.language.lower().startswith(lang_q)
+                or lang_q in v.language_name.lower()
+            ]
+        if gender:
+            g_q = gender.strip().lower()
+            catalog = [v for v in catalog if v.gender.lower() == g_q]
+        if q:
+            needle = q.strip().lower()
+            catalog = [
+                v
+                for v in catalog
+                if needle in v.id.lower()
+                or needle in v.name.lower()
+                or needle in v.language_name.lower()
+                or needle in v.accent.lower()
+            ]
+        return catalog
+
+    def get_voice(self, voice_id: str) -> VoiceInfo | None:
+        ids = self.backend.available_voice_ids()
+        if voice_id not in ids:
+            return None
+        return voice_info_from_id(voice_id, available=True)
+
+    def _validate_voice(self, voice_id: str) -> str:
+        vid = (voice_id or self.default_voice).strip()
+        if vid not in self.backend.available_voice_ids():
+            raise ValueError(f"unknown voice {vid!r}")
+        return vid
+
+    @staticmethod
+    def _cache_key(
+        *,
+        text: str,
+        voice: str,
+        speed: float,
+        lang: str,
+        fmt: str,
+    ) -> str:
+        payload = f"kokoro-v1.0|{voice}|{speed:.3f}|{lang}|{fmt}|{normalize_text(text)}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        speed: float = 1.0,
+        lang: str = "auto",
+        fmt: str = "wav",
+        words: list[WordSpan] | None = None,
+    ) -> SynthesizedAudio:
+        clean = normalize_text(text)
+        if not clean:
+            raise ValueError("text must not be empty")
+        if not (0.5 <= speed <= 2.0):
+            raise ValueError("speed must be between 0.5 and 2.0")
+        vid = self._validate_voice(voice or self.default_voice)
+        eff_lang = resolve_lang(vid, clean, lang)
+        fmt_norm = fmt.lower()
+        key = self._cache_key(
+            text=clean,
+            voice=vid,
+            speed=speed,
+            lang=eff_lang,
+            fmt=fmt_norm,
+        )
+        word_spans = words if words is not None else tokenize_words(clean)
+
+        async def _load() -> tuple[SynthesizedAudio, int]:
+            pcm, sr = await self.backend.synthesize_pcm(
+                clean, voice=vid, speed=speed, lang=eff_lang
+            )
+            audio_bytes, ctype = await asyncio.to_thread(
+                encode_audio, pcm, sample_rate=sr, fmt=fmt_norm
+            )
+            dur_ms = round(len(pcm) * 1000 / sr) if sr > 0 else 0
+            timings = estimate_word_timings(word_spans, dur_ms)
+            item = SynthesizedAudio(
+                audio_bytes=audio_bytes,
+                content_type=ctype,
+                duration_ms=dur_ms,
+                sample_rate=sr,
+                voice=vid,
+                lang=eff_lang,
+                fmt=fmt_norm,
+                timings=timings,
+                pcm=pcm,
+            )
+            return item, len(audio_bytes) + pcm.nbytes
+
+        item, hit = await self.cache.get_or_create(key, _load)
+        if hit == item.cache_hit:
+            return item
+        return SynthesizedAudio(
+            audio_bytes=item.audio_bytes,
+            content_type=item.content_type,
+            duration_ms=item.duration_ms,
+            sample_rate=item.sample_rate,
+            voice=item.voice,
+            lang=item.lang,
+            fmt=item.fmt,
+            timings=item.timings,
+            pcm=item.pcm,
+            cache_hit=hit,
+        )
+
+    async def synthesize_from_word(
+        self,
+        words: list[WordSpan],
+        *,
+        from_word: int = 0,
+        voice: str | None = None,
+        speed: float = 1.0,
+        lang: str = "auto",
+        fmt: str = "wav",
+    ) -> SynthesizedAudio:
+        if not words:
+            raise ValueError("sentence has no words")
+        if from_word < 0 or from_word >= len(words):
+            raise ValueError(f"from_word {from_word} out of range 0..{len(words) - 1}")
+        sliced_words = words[from_word:]
+        sliced_text = " ".join(w.text for w in sliced_words)
+        return await self.synthesize(
+            sliced_text,
+            voice=voice,
+            speed=speed,
+            lang=lang,
+            fmt=fmt,
+            words=sliced_words,
+        )
+
+    async def splice_mid_sentence(
+        self,
+        words: list[WordSpan],
+        *,
+        split_word: int,
+        old_voice: str,
+        new_voice: str,
+        speed: float = 1.0,
+        lang: str = "auto",
+        fmt: str = "wav",
+        crossfade_ms: int = 60,
+    ) -> tuple[SynthesizedAudio, int]:
+        """Render words[:split_word] in old_voice and words[split_word:] in new_voice with crossfade."""
+        if not words:
+            raise ValueError("sentence has no words")
+        if split_word <= 0:
+            seg = await self.synthesize_from_word(
+                words, from_word=0, voice=new_voice, speed=speed, lang=lang, fmt=fmt
+            )
+            return seg, 0
+        if split_word >= len(words):
+            seg = await self.synthesize_from_word(
+                words, from_word=0, voice=old_voice, speed=speed, lang=lang, fmt=fmt
+            )
+            return seg, seg.duration_ms
+
+        prefix_words = words[:split_word]
+        suffix_words = words[split_word:]
+        prefix_seg, suffix_seg = await asyncio.gather(
+            self.synthesize(
+                " ".join(w.text for w in prefix_words),
+                voice=old_voice,
+                speed=speed,
+                lang=lang,
+                fmt="pcm",
+                words=prefix_words,
+            ),
+            self.synthesize(
+                " ".join(w.text for w in suffix_words),
+                voice=new_voice,
+                speed=speed,
+                lang=lang,
+                fmt="pcm",
+                words=suffix_words,
+            ),
+        )
+        sr = prefix_seg.sample_rate or SAMPLE_RATE
+        combined_pcm = crossfade_pcm(
+            prefix_seg.pcm,
+            suffix_seg.pcm,
+            sample_rate=sr,
+            fade_ms=crossfade_ms,
+        )
+        audio_bytes, ctype = await asyncio.to_thread(
+            encode_audio, combined_pcm, sample_rate=sr, fmt=fmt.lower()
+        )
+        switched_at_ms = max(0, prefix_seg.duration_ms - min(crossfade_ms, prefix_seg.duration_ms))
+        shifted_suffix = [
+            WordTiming(
+                index=t.index,
+                word=t.word,
+                start_ms=switched_at_ms + t.start_ms,
+                end_ms=switched_at_ms + t.end_ms,
+            )
+            for t in suffix_seg.timings
+        ]
+        total_ms = round(len(combined_pcm) * 1000 / sr) if sr > 0 else 0
+        merged = SynthesizedAudio(
+            audio_bytes=audio_bytes,
+            content_type=ctype,
+            duration_ms=total_ms,
+            sample_rate=sr,
+            voice=f"{old_voice}->{new_voice}",
+            lang=suffix_seg.lang,
+            fmt=fmt.lower(),
+            timings=[*prefix_seg.timings, *shifted_suffix],
+            pcm=combined_pcm,
+            cache_hit=prefix_seg.cache_hit and suffix_seg.cache_hit,
+        )
+        return merged, switched_at_ms
+
+    async def preview_voice(
+        self,
+        voice_id: str,
+        *,
+        text: str | None = None,
+        lang: str = "auto",
+        speed: float = 1.0,
+        fmt: str = "wav",
+    ) -> SynthesizedAudio:
+        vid = self._validate_voice(voice_id)
+        info = voice_info_from_id(vid)
+        sample = text.strip() if text and text.strip() else info.sample_text
+        eff_lang = info.language if (not text or not text.strip()) and lang == "auto" else lang
+        return await self.synthesize(
+            sample, voice=vid, speed=speed, lang=eff_lang, fmt=fmt
+        )

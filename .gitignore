@@ -40,6 +40,10 @@ yarn-error.log*
 # local text scratch files
 *.txt
 
+# pybookapi dependency manifests are required by the CI workflows
+!pybookapi/requirements.txt
+!pybookapi/requirements-dev.txt
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts

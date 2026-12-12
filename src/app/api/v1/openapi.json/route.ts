@@ -1562,7 +1562,7 @@ export function buildOpenApiDocument() {
           operationId: "getTunnelUrl",
           summary: "Read a published throwaway tunnel URL",
           description:
-            "Public read of one named tunnel slot (?name=t3, ?name=transcript, ?name=decision, or ?name=afterlife, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot's full /pair#token= pairing URL when fresh; /afterlife/* redirects to the afterlife slot's Antra API tunnel.",
+            "Public read of one named tunnel slot (?name=t3, ?name=transcript, ?name=decision, ?name=afterlife, or ?name=pybook, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot's full /pair#token= pairing URL when fresh; /afterlife/* redirects to the afterlife slot's Antra API tunnel; /pybook/* redirects to the pybook slot's pybookapi tunnel.",
           parameters: [
             {
               name: "name",
@@ -1570,10 +1570,10 @@ export function buildOpenApiDocument() {
               required: true,
               schema: {
                 type: "string",
-                enum: ["t3", "transcript", "decision", "afterlife"],
+                enum: ["t3", "transcript", "decision", "afterlife", "pybook"],
               },
               description:
-                "Tunnel slot: t3 (T3 remote-dev pairing URL), transcript (throwaway tts-test helper), decision (throwaway Qwen3-0.6B decision helper), or afterlife (Antra API helper fronted by /afterlife/*).",
+                "Tunnel slot: t3 (T3 remote-dev pairing URL), transcript (throwaway tts-test helper), decision (throwaway Qwen3-0.6B decision helper), afterlife (Antra API helper fronted by /afterlife/*), or pybook (pybookapi helper fronted by /pybook/*).",
             },
           ],
           responses: {
@@ -1608,7 +1608,13 @@ export function buildOpenApiDocument() {
                   properties: {
                     name: {
                       type: "string",
-                      enum: ["t3", "transcript", "decision", "afterlife"],
+                      enum: [
+                        "t3",
+                        "transcript",
+                        "decision",
+                        "afterlife",
+                        "pybook",
+                      ],
                     },
                     url: {
                       type: "string",

@@ -638,10 +638,151 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Cache Kokoro ONNX weights (pybookapi TTS)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/pybookapi-tts/models
+          key: kokoro-onnx-v1.0-models
+
+      - name: Start pybookapi + Kokoro ONNX (port 8787)
+        id: pybook
+        continue-on-error: true
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/pybookapi/app/main.py" ]; then
+            echo "pybookapi/app/main.py not present; skipping pybookapi startup."
+            exit 0
+          fi
+          if ! command -v espeak-ng >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng ffmpeg
+          fi
+          if [ ! -x "$GITHUB_WORKSPACE/pybookapi/.venv/bin/python" ]; then
+            python3 -m venv "$GITHUB_WORKSPACE/pybookapi/.venv"
+          fi
+          "$GITHUB_WORKSPACE/pybookapi/.venv/bin/pip" install -q --upgrade pip
+          "$GITHUB_WORKSPACE/pybookapi/.venv/bin/pip" install -q -r "$GITHUB_WORKSPACE/pybookapi/requirements.txt"
+          mkdir -p /tmp/pybookapi-tts/models /tmp/pybookapi-tts/cache
+          if [ ! -s /tmp/pybookapi-tts/models/kokoro-v1.0.onnx ]; then
+            curl -fsSL -L --retry 3 -o /tmp/pybookapi-tts/models/kokoro-v1.0.onnx \
+              "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+          fi
+          if [ ! -s /tmp/pybookapi-tts/models/voices-v1.0.bin ]; then
+            curl -fsSL -L --retry 3 -o /tmp/pybookapi-tts/models/voices-v1.0.bin \
+              "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+          fi
+          (
+            cd "$GITHUB_WORKSPACE/pybookapi"
+            BOOKAPI_TTS_ENABLED=1 \
+            BOOKAPI_TTS_PRELOAD=1 \
+            BOOKAPI_TTS_THREADS=4 \
+            BOOKAPI_TTS_MAX_CONCURRENCY=2 \
+            OMP_NUM_THREADS=4 \
+            nohup "$GITHUB_WORKSPACE/pybookapi/.venv/bin/granian" \
+              --interface asgi app.main:app \
+              --host 127.0.0.1 --port 8787 --workers 1 \
+              > /tmp/pybookapi.log 2>&1 &
+            echo $! > /tmp/pybookapi.pid
+          )
+          for i in $(seq 1 45); do
+            if curl -sf http://127.0.0.1:8787/api/v1/tts/health | grep -q '"ready":true'; then
+              echo "pybookapi + Kokoro ONNX is ready on 127.0.0.1:8787"
+              echo "ready=1" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "pybookapi did not become ready in 90s (fail-open); log tail:"
+          tail -n 40 /tmp/pybookapi.log || true
+
+      - name: Start pybookapi Cloudflare quick tunnel + publish URL
+        id: pybook_tunnel
+        if: steps.pybook.outputs.ready == '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: |
+          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
+          fi
+          PYBOOK_HOST=""
+          for attempt in $(seq 1 4); do
+            : > /tmp/pybook-cloudflared.log
+            nohup cloudflared tunnel --url http://127.0.0.1:8787 --no-autoupdate > /tmp/pybook-cloudflared.log 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 45); do
+              PYBOOK_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/pybook-cloudflared.log | head -n 1 || true)
+              if [ -n "$PYBOOK_HOST" ]; then break; fi
+              if ! kill -0 "$CF_PID" 2>/dev/null; then break; fi
+              sleep 2
+            done
+            if [ -n "$PYBOOK_HOST" ]; then break; fi
+            kill "$CF_PID" 2>/dev/null || true
+            wait "$CF_PID" 2>/dev/null || true
+            if [ "$attempt" -lt 4 ]; then
+              sleep $((attempt * 30))
+            fi
+          done
+          if [ -z "$PYBOOK_HOST" ]; then
+            echo "pybookapi quick-tunnel failed (fail-open); T3 continues."
+            tail -n 30 /tmp/pybook-cloudflared.log || true
+            exit 0
+          fi
+          echo "host=$PYBOOK_HOST" >> "$GITHUB_OUTPUT"
+          {
+            echo "PYBOOK_TUNNEL=$PYBOOK_HOST"
+            echo "PYBOOK_TTS_UI=$PYBOOK_HOST/ui/tts.html"
+            echo "PYBOOK_VOICES=$PYBOOK_HOST/api/v1/tts/voices"
+          } > "$GITHUB_WORKSPACE/pybook-url.txt"
+          {
+            echo "### Pybookapi + Kokoro ONNX (54 voices)"
+            echo "- Root: $PYBOOK_HOST"
+            echo "- Audio Studio UI: $PYBOOK_HOST/ui/tts.html"
+            echo "- Voices API: $PYBOOK_HOST/api/v1/tts/voices"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "TUNNEL_UPDATE_TOKEN not set; pybook-url.txt artifact remains the pointer."
+            exit 0
+          fi
+          PUBLISHED_SLOT=""
+          for SLOT in pybook transcript; do
+            RESP="$(mktemp)"
+            HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST \
+              "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"name\": \"$SLOT\", \"url\": \"$PYBOOK_HOST\", \"runId\": \"${{ github.run_id }}\"}" \
+              2>/dev/null || true)"
+            rm -f "$RESP"
+            echo "PYBOOK_BLOB_PUBLISH slot=$SLOT http_code=$HTTP_CODE"
+            case "$HTTP_CODE" in
+              2??)
+                PUBLISHED_SLOT="$SLOT"
+                break
+                ;;
+              400) continue ;;
+              *) break ;;
+            esac
+          done
+          if [ -n "$PUBLISHED_SLOT" ]; then
+            echo "slot=$PUBLISHED_SLOT" >> "$GITHUB_OUTPUT"
+            echo "PYBOOK_TUNNEL_SLOT=$PUBLISHED_SLOT" >> "$GITHUB_WORKSPACE/pybook-url.txt"
+          fi
+
+      - name: Upload pybook URL (artifact fallback)
+        if: steps.pybook_tunnel.outputs.host != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: pybook-url
+          path: pybook-url.txt
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Keep alive and refresh pairing URL every 4 minutes
         if: steps.tunnel.outputs.host != ''
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          PYBOOK_HOST: ${{ steps.pybook_tunnel.outputs.host }}
+          PYBOOK_SLOT: ${{ steps.pybook_tunnel.outputs.slot }}
         run: |
           set -uo pipefail
           TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
@@ -726,6 +867,16 @@ jobs:
             if [ "$T3_ALIVE" = 1 ]; then
               refresh_pairing
             fi
+            if [ -n "${PYBOOK_HOST:-}" ] && [ -n "${PYBOOK_SLOT:-}" ] && [ -n "${TUNNEL_UPDATE_TOKEN:-}" ] && [ $((i % 7)) -eq 0 ]; then
+              if curl -sf http://127.0.0.1:8787/api/v1/tts/health >/dev/null; then
+                curl -sS -o /dev/null --max-time 20 -X POST \
+                  "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+                  -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+                  -H "Content-Type: application/json" \
+                  -d "{\"name\": \"$PYBOOK_SLOT\", \"url\": \"$PYBOOK_HOST\", \"runId\": \"${{ github.run_id }}\"}" \
+                  2>/dev/null || true
+              fi
+            fi
             if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
               DEAD_COUNT=0
             else
@@ -747,7 +898,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -761,11 +912,12 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/caches" 2>/dev/null || true
           cp ~/.t3/caches/opencode.json "$GITHUB_WORKSPACE/caches/opencode.json" 2>/dev/null || true
           TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
+          PYBOOK_HOST="${{ steps.pybook_tunnel.outputs.host }}"
           PAIRING_PUBLIC="${T3_LATEST_PAIRING:-}"
           if [ -z "$PAIRING_PUBLIC" ]; then
             PAIRING_PUBLIC="${{ steps.tunnel.outputs.pairing }}"
           fi
-          GITHUB_RUN_NUMBER="${{ github.run_number }}" TUNNEL_HOST="$TUNNEL_HOST" PAIRING_PUBLIC="$PAIRING_PUBLIC" ENVIRONMENT_ID="$ENVIRONMENT_ID" python3 - <<'EOF'
+          GITHUB_RUN_NUMBER="${{ github.run_number }}" TUNNEL_HOST="$TUNNEL_HOST" PYBOOK_HOST="$PYBOOK_HOST" PAIRING_PUBLIC="$PAIRING_PUBLIC" ENVIRONMENT_ID="$ENVIRONMENT_ID" python3 - <<'EOF'
           import json, os, re
           # Drop any key whose name looks credential-ish (settings.json holds
           # provider config + serverPassword; caches/opencode.json holds an
@@ -824,6 +976,7 @@ jobs:
           state = {
             "run_number": int(os.environ.get("GITHUB_RUN_NUMBER", "0")),
             "tunnel_url": tunnel_host,
+            "pybook_tunnel_url": os.environ.get("PYBOOK_HOST", ""),
             "pairing_url": masked_pairing,
             # Compat: set once at publish time under the single-mint policy.
             "last_remint_at": minted_at,
