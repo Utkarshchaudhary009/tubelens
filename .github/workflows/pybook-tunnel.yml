@@ -155,7 +155,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Publish + keep alive (replaces previous session)
+      - name: Publish once + keep alive (replaces previous session)
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
           GH_TOKEN: ${{ github.token }}
@@ -185,8 +185,7 @@ jobs:
             if curl -sf "http://127.0.0.1:$LOCAL_PORT/api/v1/tts/health" >/dev/null \
               && curl -sf "$TUNNEL_URL/api/v1/tts/health" >/dev/null; then
               DEAD=0
-              publish
-              echo "[$i/10] healthy; slot refreshed."
+              echo "[$i/10] healthy; keepalive only (no re-publish)."
             else
               DEAD=$((DEAD + 1))
               echo "[$i/10] health check failed ($DEAD/3)."

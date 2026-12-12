@@ -260,6 +260,40 @@ describe("handleTunnelWrite", () => {
     expect(savedSlot).toBe("t3");
   });
 
+  test("calls onSaved after a successful write", async () => {
+    const savedSlots: string[] = [];
+    const d = deps({
+      onSaved: (slot) => savedSlots.push(slot),
+      store: {
+        read: async () => null,
+        write: async (_slot, rec) => rec,
+      },
+    });
+    const res = await handleTunnelWrite(
+      writeReq({ name: "pybook", url: URL }, "Bearer secret-token"),
+      d,
+    );
+    expect(res.status).toBe(200);
+    expect(savedSlots).toEqual(["pybook"]);
+  });
+
+  test("a throwing onSaved hook never fails the publish", async () => {
+    const d = deps({
+      onSaved: () => {
+        throw new Error("cache store missing");
+      },
+      store: {
+        read: async () => null,
+        write: async (_slot, rec) => rec,
+      },
+    });
+    const res = await handleTunnelWrite(
+      writeReq({ name: "t3", url: URL }, "Bearer secret-token"),
+      d,
+    );
+    expect(res.status).toBe(200);
+  });
+
   test("502 when the store write fails", async () => {
     const d = deps({
       store: {

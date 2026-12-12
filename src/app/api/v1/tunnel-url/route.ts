@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { CACHE_CONTROL, getRequestId, successResponse } from "@/lib/envelope";
 import { errorResponse } from "@/lib/errors";
+import { invalidateTunnelPointer } from "@/lib/tunnel-pointer";
 import {
   isTunnelStoreConfigured,
   readTunnelRecord,
@@ -29,7 +30,13 @@ const tunnelStore: TunnelStore = {
 };
 
 function deps(): TunnelDeps {
-  return { store: tunnelStore, expectedToken: process.env.TUNNEL_UPDATE_TOKEN };
+  return {
+    store: tunnelStore,
+    expectedToken: process.env.TUNNEL_UPDATE_TOKEN,
+    // A publish is the only way a pointer changes, so this is the exact
+    // moment to drop the shared read cache. No TTL, no stale window.
+    onSaved: () => invalidateTunnelPointer(),
+  };
 }
 
 // Public read: { data: { url, runId, updatedAt } } or { data: null } when no

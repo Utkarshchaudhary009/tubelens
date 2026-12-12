@@ -2,10 +2,8 @@ import { type NextRequest, NextResponse } from "next/server";
 import { buildAfterlifeTarget } from "@/lib/afterlife";
 import { getRequestId } from "@/lib/envelope";
 import { errorResponse } from "@/lib/errors";
-import {
-  isTunnelStoreConfigured,
-  readTunnelRecordCached,
-} from "@/lib/tunnel-store";
+import { readTunnelPointer } from "@/lib/tunnel-pointer";
+import { isTunnelStoreConfigured } from "@/lib/tunnel-store";
 
 // Stable entry point for the ephemeral Antra API (the cloned afterlife/
 // FastAPI service). The afterlife-tunnel GitHub Action publishes its current
@@ -36,7 +34,7 @@ async function redirectToAfterlife(req: NextRequest): Promise<NextResponse> {
 
   let url: string | null = null;
   try {
-    const rec = await readTunnelRecordCached("afterlife");
+    const rec = await readTunnelPointer("afterlife");
     url = rec?.url ?? null;
   } catch (err) {
     // Fail-typed, but keep the real store cause in Vercel logs.

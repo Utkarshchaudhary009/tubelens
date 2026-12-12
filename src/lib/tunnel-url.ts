@@ -99,6 +99,8 @@ export interface TunnelStore {
 export interface TunnelDeps {
   store: TunnelStore;
   expectedToken: string | undefined;
+  /** Called after a successful save (cache invalidation hook). */
+  onSaved?: (slot: TunnelSlot) => void;
 }
 
 /** Constant-time-ish bearer comparison; false when no token is configured. */
@@ -255,6 +257,19 @@ export async function handleTunnelWrite(req: NextRequest, deps: TunnelDeps) {
     // TTL — steady state never waits on expiry/propagation.
     clearTunnelCache(slot.slot);
     setCachedTunnelUrl(slot.slot, saved.url);
+    // The shared pointer cache must see the new URL on the very next request.
+    // Invalidation is fail-open: a publish that already succeeded stays 2xx
+    // even if the cache hook throws (the next cold read still self-heals).
+    try {
+      deps.onSaved?.(slot.slot);
+    } catch (err) {
+      console.error("[tunnel-url] cache invalidation failed", {
+        requestId,
+        slot: slot.slot,
+        error:
+          err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      });
+    }
     return successResponse(saved, {
       requestId,
       cacheControl: CACHE_CONTROL.noStore,

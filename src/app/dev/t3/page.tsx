@@ -1,8 +1,6 @@
 import { redirect } from "next/navigation";
-import {
-  isTunnelStoreConfigured,
-  readTunnelRecordCached,
-} from "@/lib/tunnel-store";
+import { readTunnelPointer } from "@/lib/tunnel-pointer";
+import { isTunnelStoreConfigured } from "@/lib/tunnel-store";
 import { isT3PairingUrl } from "@/lib/tunnel-url";
 
 // /dev/t3 — bounce the browser straight into the live T3 remote-dev session.
@@ -42,7 +40,7 @@ async function getPairingRecord(): Promise<TunnelSlotPayload["data"]> {
     return null;
   }
   try {
-    return await readTunnelRecordCached("t3");
+    return await readTunnelPointer("t3");
   } catch (err) {
     // Fail-open holding page, but leave the real store cause in Vercel logs
     // so a broken store doesn't look like "no session published yet".

@@ -777,82 +777,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Keep alive and refresh pairing URL every 4 minutes
+      - name: Keep alive (single publish, no re-mint)
         if: steps.tunnel.outputs.host != ''
-        env:
-          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-          PYBOOK_HOST: ${{ steps.pybook_tunnel.outputs.host }}
-          PYBOOK_SLOT: ${{ steps.pybook_tunnel.outputs.slot }}
         run: |
           set -uo pipefail
           TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
 
-          # T3 pairing URLs expire after about five minutes. The previous
-          # single-mint implementation left /dev/t3 pointing at an expired
-          # token for almost the entire 4h36m session. Mint and publish a
-          # fresh URL every four minutes so the public handoff stays usable.
-          refresh_pairing() {
-            local fresh local_token public payload http_code
-            fresh="$(timeout 45 t3 pair --ttl 5h 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
-            if [ -z "$fresh" ]; then
-              fresh="$(timeout 45 t3 pair 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
-            fi
-            if [ -z "$fresh" ]; then
-              echo "Pairing refresh could not mint a new token; keeping the current slot (will retry next interval)."
-              return 0
-            fi
-
-            echo "::add-mask::$fresh"
-            local_token="$(printf '%s' "$fresh" | sed -n 's/.*#token=//p')"
-            [ -z "$local_token" ] || echo "::add-mask::$local_token"
-            public="$(printf '%s' "$fresh" | sed -E "s|http://[^[:space:]/]*:3773|$TUNNEL_HOST|")"
-            case "$public" in
-              https://*.trycloudflare.com/pair\#token=?*) ;;
-              *)
-                echo "Pairing refresh returned an unexpected URL shape; skipping publish."
-                return 0
-                ;;
-            esac
-            echo "::add-mask::$public"
-
-            # Keep the latest successfully minted value available to the
-            # final state snapshot; never echo the credential to the log.
-            {
-              printf 'Connection string: http://127.0.0.1:3773\n'
-              printf 'Pairing URL: %s\n' "$public"
-              printf 'PUBLIC_TUNNEL=%s\n' "$TUNNEL_HOST"
-              printf 'PUBLIC_PAIRING=%s\n' "$public"
-            } > "$GITHUB_WORKSPACE/t3-url.txt"
-
-            if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-              echo "TUNNEL_UPDATE_TOKEN missing; refreshed URL is local to this run, but /dev/t3 cannot be updated."
-              return 0
-            fi
-
-            payload="$(mktemp)"
-            python3 - "$public" "${{ github.run_id }}" > "$payload" <<'PY'
-          import json, sys
-          print(json.dumps({"name": "t3", "url": sys.argv[1], "runId": sys.argv[2]}))
-          PY
-            http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
-              "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
-              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
-              -H "Content-Type: application/json" \
-              --data-binary "@$payload" 2>/dev/null || true)"
-            rm -f "$payload"
-            case "$http_code" in
-              2??)
-                date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
-                echo "T3_LATEST_PAIRING=$public" >> "$GITHUB_ENV"
-                echo "Pairing URL refreshed and published (HTTP $http_code)."
-                ;;
-              *)
-                echo "Pairing URL minted, but publish failed (HTTP ${http_code:-000}); retrying next interval."
-                ;;
-            esac
-          }
-
-          echo "T3 session live; refreshing the short-lived pairing token every four minutes."
+          # The pairing URL was minted once and published in the step above.
+          # Nothing here re-mints or re-POSTs: the slot changes only when a new
+          # session run publishes. This loop is a plain liveness keepalive.
+          echo "T3 session live; keepalive only (no pairing re-mint, no re-publish)."
           DEAD_COUNT=0
           for i in $(seq 1 69); do
             sleep 240
@@ -864,19 +798,6 @@ jobs:
               2??|3??|4??) TUN_ALIVE=1 ;;
             esac
             echo "[$i/69] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE"
-            if [ "$T3_ALIVE" = 1 ]; then
-              refresh_pairing
-            fi
-            if [ -n "${PYBOOK_HOST:-}" ] && [ -n "${PYBOOK_SLOT:-}" ] && [ -n "${TUNNEL_UPDATE_TOKEN:-}" ] && [ $((i % 7)) -eq 0 ]; then
-              if curl -sf http://127.0.0.1:8787/api/v1/tts/health >/dev/null; then
-                curl -sS -o /dev/null --max-time 20 -X POST \
-                  "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
-                  -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"name\": \"$PYBOOK_SLOT\", \"url\": \"$PYBOOK_HOST\", \"runId\": \"${{ github.run_id }}\"}" \
-                  2>/dev/null || true
-              fi
-            fi
             if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
               DEAD_COUNT=0
             else

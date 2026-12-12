@@ -7,9 +7,12 @@
 # the saved tunnel (subpath + query preserved), so clients use
 # https://tubelens-neon.vercel.app/afterlife/... instead of the random host.
 #
-# The job stays alive for ~5h and re-publishes the same URL every ~29 min.
-# `concurrency.cancel-in-progress` makes a NEW run replace (cancel) the old
-# one, and last-writer-wins on the slot means the newest tunnel is served.
+# Each job publishes the URL once, then stays alive for ~5h (10 x 29 min
+# keepalive) without re-publishing. A new run starts ~4h50m after the previous one,
+# BEFORE the old job reaches its 5h lifetime, and
+# `concurrency.cancel-in-progress` makes that new run replace (cancel) the old
+# one. Last-writer-wins on the slot means the newest tunnel is served, so there
+# is always an overlap instead of a gap.
 name: afterlife-tunnel
 
 on:
@@ -262,8 +265,7 @@ jobs:
             if curl -sf "http://127.0.0.1:$LOCAL_PORT/health" >/dev/null \
               && curl -sf "$TUNNEL_URL/health" >/dev/null; then
               DEAD=0
-              publish
-              echo "[$i/10] healthy; slot refreshed."
+              echo "[$i/10] healthy; keepalive only (no re-publish)."
             else
               DEAD=$((DEAD + 1))
               echo "[$i/10] health check failed ($DEAD/3)."

@@ -23,17 +23,6 @@ const REDIS_KEY_PREFIX = "tunnel-url:";
 /** Blob CDN cache window for the fallback store (overwritten in place). */
 const TUNNEL_BLOB_CACHE_MAX_AGE = 7 * 60 * 60;
 
-/**
- * Per-instance memory TTL for a slot's pointer. The front doors read every
- * request (/pybook/*, /afterlife/*, /dev/t3), so this caps backend reads at one
- * per slot per window per warm instance; isTunnelStoreConfigured + a warm
- * instance means Upstash commands drop from one-per-request to at most two per
- * minute. Cross-instance staleness after a publish is bounded by the same
- * window; the publishing instance refreshes its own entry immediately
- * (refresh-on-save in writeTunnelRecord).
- */
-export const TUNNEL_POINTER_CACHE_TTL_MS = 30_000;
-
 /** Redis key for one slot's pointer. */
 export function tunnelRedisKey(slot: TunnelSlot): string {
   return `${REDIS_KEY_PREFIX}${slot}`;
@@ -91,56 +80,6 @@ export function parseTunnelRecordValue(raw: unknown): TunnelRecord | null {
   return parseStoredTunnel(raw);
 }
 
-interface CachedPointer {
-  record: TunnelRecord | null;
-  fetchedAt: number;
-}
-
-interface PointerCacheState {
-  entries: Partial<Record<TunnelSlot, CachedPointer>>;
-  inflight: Partial<Record<TunnelSlot, Promise<TunnelRecord | null>>>;
-}
-
-function pointerCacheState(): PointerCacheState {
-  const g = globalThis as unknown as {
-    __tubelensTunnelPointers?: PointerCacheState;
-  };
-  g.__tubelensTunnelPointers ??= { entries: {}, inflight: {} };
-  return g.__tubelensTunnelPointers;
-}
-
-/**
- * Cache one slot's pointer (refresh-on-save). Writes land here so the
- * publishing instance serves the new URL immediately, without waiting for the
- * TTL. Null is cached too: a slot with no published run should not re-read the
- * backend on every holding-page hit.
- */
-export function setCachedTunnelRecord(
-  slot: TunnelSlot,
-  record: TunnelRecord | null,
-  now: number = Date.now(),
-): void {
-  const state = pointerCacheState();
-  state.entries[slot] = { record, fetchedAt: now };
-  delete state.inflight[slot];
-}
-
-/** Drop one slot's (or every slot's) memory pointer. */
-export function clearTunnelRecordCache(slot?: TunnelSlot): void {
-  const state = pointerCacheState();
-  if (slot === undefined) {
-    for (const key of Object.keys(state.entries) as TunnelSlot[]) {
-      delete state.entries[key];
-    }
-    for (const key of Object.keys(state.inflight) as TunnelSlot[]) {
-      delete state.inflight[key];
-    }
-    return;
-  }
-  delete state.entries[slot];
-  delete state.inflight[slot];
-}
-
 async function readFromBlob(slot: TunnelSlot): Promise<TunnelRecord | null> {
   const { get } = await import("@vercel/blob");
   // Leave caching enabled. In @vercel/blob 2.6+, useCache defaults to true.
@@ -171,59 +110,6 @@ export async function readTunnelRecord(
   return readFromBlob(slot);
 }
 
-export interface ReadTunnelRecordCachedOptions {
-  /** Freshness window; defaults to TUNNEL_POINTER_CACHE_TTL_MS. */
-  ttlMs?: number;
-  /** Clock override for tests. */
-  now?: () => number;
-}
-
-/**
- * Cached variant of {@link readTunnelRecord} for hot redirect paths. Serves a
- * memory hit for the TTL, joins concurrent cold reads into one backend call,
- * and never serves a value older than a write that landed mid-read.
- *
- * Throws on backend failures (callers map to typed 503s) — a cold miss with no
- * store is the real "unavailable" signal, so it must not be hidden by cache.
- */
-export async function readTunnelRecordCached(
-  slot: TunnelSlot,
-  opts: ReadTunnelRecordCachedOptions = {},
-): Promise<TunnelRecord | null> {
-  const nowFn = opts.now ?? Date.now;
-  const ttlMs = opts.ttlMs ?? TUNNEL_POINTER_CACHE_TTL_MS;
-  const state = pointerCacheState();
-  const cached = state.entries[slot];
-  if (cached && nowFn() - cached.fetchedAt < ttlMs) {
-    return cached.record;
-  }
-  const joined = state.inflight[slot];
-  if (joined) {
-    return joined;
-  }
-  const readStarted = nowFn();
-  let pending: Promise<TunnelRecord | null> | undefined;
-  pending = (async (): Promise<TunnelRecord | null> => {
-    try {
-      const record = await readTunnelRecord(slot);
-      const current = state.entries[slot];
-      if (current && current.fetchedAt > readStarted) {
-        // A write refreshed the slot while this read was in flight; the
-        // writer's pointer is newer than what the backend read returned.
-        return current.record;
-      }
-      state.entries[slot] = { record, fetchedAt: nowFn() };
-      return record;
-    } finally {
-      if (state.inflight[slot] === pending) {
-        delete state.inflight[slot];
-      }
-    }
-  })();
-  state.inflight[slot] = pending;
-  return pending;
-}
-
 /**
  * Overwrites one slot's pointer. Prefers Redis (Vercel KV) and falls back to
  * private Blob storage. Returns the saved record.
@@ -237,7 +123,6 @@ export async function writeTunnelRecord(
   const cfg = redisConfig();
   if (cfg) {
     await getRedis(cfg).set(tunnelRedisKey(slot), JSON.stringify(rec));
-    setCachedTunnelRecord(slot, rec);
     return rec;
   }
   const { put } = await import("@vercel/blob");
@@ -249,6 +134,5 @@ export async function writeTunnelRecord(
     allowOverwrite: true,
     cacheControlMaxAge: TUNNEL_BLOB_CACHE_MAX_AGE,
   });
-  setCachedTunnelRecord(slot, rec);
   return rec;
 }
