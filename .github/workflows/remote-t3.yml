@@ -496,18 +496,59 @@ jobs:
           if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
             echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
           fi
-          nohup cloudflared tunnel --url http://localhost:3773 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-          echo "Waiting for tunnel URL..."
+          # Quick Tunnels can be rate-limited (HTTP 429). Do not silently
+          # continue into a save-and-self-chain cycle with no public endpoint.
+          # Retry with increasing delays, and stop each failed cloudflared
+          # process before requesting another tunnel.
           TUNNEL_HOST=""
-          for i in $(seq 1 45); do
-            TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_HOST" ]; then break; fi
-            sleep 2
+          MAX_TUNNEL_ATTEMPTS=4
+          CLOUDFLARED_PID=""
+          for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --url http://localhost:3773 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+            CLOUDFLARED_PID=$!
+            echo "Requesting Cloudflare Quick Tunnel (attempt $attempt/$MAX_TUNNEL_ATTEMPTS)..."
+
+            # Wait up to 90 seconds, but detect an early exit (for example,
+            # Cloudflare's immediate 429 response) instead of sleeping blindly.
+            for i in $(seq 1 45); do
+              TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              if [ -n "$TUNNEL_HOST" ]; then break; fi
+              if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+                echo "cloudflared exited before publishing a tunnel URL."
+                break
+              fi
+              sleep 2
+            done
+
+            if [ -n "$TUNNEL_HOST" ]; then
+              echo "Cloudflare Quick Tunnel provisioned on attempt $attempt."
+              break
+            fi
+
+            echo "Tunnel attempt $attempt did not produce a public URL."
+            tail -n 20 /tmp/cloudflared.log || true
+
+            if kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+              kill "$CLOUDFLARED_PID" 2>/dev/null || true
+              wait "$CLOUDFLARED_PID" 2>/dev/null || true
+            fi
+
+            if [ "$attempt" -lt "$MAX_TUNNEL_ATTEMPTS" ]; then
+              case "$attempt" in
+                1) RETRY_DELAY=60 ;;
+                2) RETRY_DELAY=120 ;;
+                *) RETRY_DELAY=240 ;;
+              esac
+              echo "Retrying Cloudflare provisioning in $RETRY_DELAY seconds."
+              sleep "$RETRY_DELAY"
+            fi
           done
+
           if [ -z "$TUNNEL_HOST" ]; then
-            echo "FAILED to get tunnel URL (fail-open: ending publish with empty outputs; work is still saved and chained)."
-            cat /tmp/cloudflared.log
-            exit 0
+            echo "::error::Cloudflare Quick Tunnel provisioning failed after $MAX_TUNNEL_ATTEMPTS attempts. State will still be saved, but this run will not self-chain without a tunnel."
+            tail -n 60 /tmp/cloudflared.log || true
+            exit 1
           fi
           LOCAL_PAIRING=$(grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' /tmp/t3.log | head -n 1 || true)
           if [ -z "$LOCAL_PAIRING" ]; then
@@ -997,7 +1038,7 @@ jobs:
       # This keeps a yielding duplicate from spawning another duplicate.
       # PAT is required: events created with GITHUB_TOKEN do not trigger workflows.
       - name: Self-chain next run
-        if: always() && steps.duplicate_guard.outcome == 'success'
+        if: always() && steps.duplicate_guard.outcome == 'success' && steps.tunnel.outcome == 'success' && steps.tunnel.outputs.host != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.PAT }}
