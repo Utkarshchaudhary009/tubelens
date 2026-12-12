@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pybookapi Audio Studio — Kokoro ONNX (54 Voices)</title>
+    <link rel="stylesheet" href="./styles.css?v=3" />
+    <style>
+      .studio-shell { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; position: relative; z-index: 2; }
+      .studio-grid { display: grid; grid-template-columns: 340px 1fr; gap: 20px; align-items: start; }
+      @media (max-width: 900px) { .studio-grid { grid-template-columns: 1fr; } }
+      .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; backdrop-filter: blur(18px); }
+      .panel h2 { margin: 0 0 12px; font-family: var(--display); font-size: 20px; }
+      .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      .input, textarea, select { width: 100%; background: rgba(0,0,0,.35); border: 1px solid var(--border); border-radius: 10px; color: var(--text); padding: 9px 12px; font: inherit; }
+      textarea { min-height: 110px; resize: vertical; line-height: 1.5; }
+      .btn { cursor: pointer; border: 1px solid var(--border-strong); background: var(--surface-strong); color: var(--text); padding: 8px 14px; border-radius: 10px; font: inherit; font-weight: 600; transition: .15s ease; }
+      .btn:hover { border-color: var(--gold); }
+      .btn-primary { background: linear-gradient(135deg, var(--gold), var(--gold-deep)); color: #16120b; border: none; }
+      .voice-list { max-height: 440px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+      .voice-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,.02); cursor: pointer; }
+      .voice-item.active { border-color: var(--teal); background: rgba(95,211,196,.12); }
+      .voice-meta { font-size: 12px; color: var(--muted); }
+      .script-view { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; max-height: 420px; overflow-y: auto; padding-right: 4px; }
+      .sent { padding: 10px 12px; border-radius: 10px; border: 1px solid transparent; background: rgba(255,255,255,.02); line-height: 1.7; }
+      .sent.active { border-color: rgba(243,202,122,.35); background: rgba(243,202,122,.06); }
+      .word { display: inline-block; padding: 1px 3px; border-radius: 5px; cursor: pointer; }
+      .word:hover { background: rgba(255,255,255,.12); }
+      .word.active { background: var(--gold); color: #16120b; font-weight: 600; }
+      .status-bar { font-size: 13px; color: var(--muted); margin-top: 10px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+      .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); color: var(--teal); }
+    </style>
+  </head>
+  <body>
+    <div class="aurora" aria-hidden="true">
+      <span class="orb orb-gold"></span>
+      <span class="orb orb-teal"></span>
+      <span class="orb orb-plum"></span>
+      <span class="grain"></span>
+    </div>
+    <header class="topbar">
+      <a class="brand" href="/ui/">
+        <span class="brand-text">
+          <strong>Lumen · Audio Studio</strong>
+          <small>Kokoro ONNX · 54 preset voices · mid-sentence switch</small>
+        </span>
+      </a>
+      <nav class="topnav">
+        <a href="/ui/">Library</a>
+        <a href="/api/v1/tts/voices" target="_blank" rel="noreferrer">54 Voices JSON</a>
+        <a href="/docs" target="_blank" rel="noreferrer">API</a>
+      </nav>
+    </header>
+    <main class="studio-shell">
+      <div class="studio-grid">
+        <aside class="panel">
+          <h2>Voices (<span id="voice-count">54</span>)</h2>
+          <div class="row" style="margin-bottom:10px;flex-wrap:nowrap;">
+            <select id="voice-select" class="input" aria-label="Select voice"></select>
+            <button id="voice-preview-btn" class="btn btn-primary" type="button" style="white-space:nowrap;">Preview</button>
+          </div>
+          <div class="row">
+            <input id="voice-search" class="input" placeholder="Search voice or language..." />
+            <select id="voice-lang" class="input">
+              <option value="">All languages</option>
+              <option value="en-us">English (US)</option>
+              <option value="en-gb">English (UK)</option>
+              <option value="es">Spanish</option>
+              <option value="fr-fr">French</option>
+              <option value="hi">Hindi</option>
+              <option value="it">Italian</option>
+              <option value="ja">Japanese</option>
+              <option value="pt-br">Portuguese (BR)</option>
+              <option value="cmn">Mandarin Chinese</option>
+            </select>
+          </div>
+          <p class="voice-meta" style="margin:8px 0 0;">Click any voice while playing to switch <strong>mid-sentence</strong>.</p>
+          <div id="voice-list" class="voice-list"></div>
+        </aside>
+
+        <section class="panel">
+          <h2>Audiobook Stream &amp; Mid-Sentence Switch</h2>
+          <div class="row" style="margin-bottom:10px;">
+            <input id="book-query" class="input" style="flex:1;" placeholder="Optional: search book in pybookapi (e.g. Frankenstein)" />
+            <button id="book-load-btn" class="btn" type="button">Load Book</button>
+          </div>
+          <textarea id="script-text">The rain tapped softly against the library window as the old clock struck midnight. Across the room, a leather-bound volume lay open on the oak desk, its pages still warm from the reading lamp. Halfway through this very sentence, tap another narrator voice, and the story continues seamlessly from the exact word you are hearing.</textarea>
+          <div class="row" style="margin-top:10px;">
+            <button id="prepare-btn" class="btn" type="button">Prepare Script</button>
+            <button id="play-btn" class="btn btn-primary" type="button">Play Stream</button>
+            <button id="stop-btn" class="btn" type="button">Stop</button>
+            <label class="voice-meta">Speed <input id="speed-input" type="number" min="0.5" max="2.0" step="0.1" value="1.0" style="width:72px;" class="input" /></label>
+            <span id="active-voice-pill" class="pill">af_heart</span>
+          </div>
+          <div class="status-bar">
+            <span id="status-text">Ready. Prepare script or press Play Stream.</span>
+            <span id="position-text">Sentence 0 · Word 0</span>
+          </div>
+          <div id="script-view" class="script-view"></div>
+        </section>
+      </div>
+    </main>
+    <script src="./tts.js?v=2"></script>
+  </body>
+</html>

@@ -643,7 +643,7 @@ describe("client-reachable source hygiene (Phase 11)", () => {
       expect(text).not.toContain("NEXT_PUBLIC_");
     }
     const page = readFileSync(join(devDir, "t3", "page.tsx"), "utf8");
-    expect(page).toContain("process.env.BLOB_READ_WRITE_TOKEN");
+    expect(page).toContain("isTunnelStoreConfigured");
   });
 
   test("no client component references server-only secret names", () => {

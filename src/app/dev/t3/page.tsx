@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { readTunnelRecord } from "@/lib/tunnel-blob";
+import { isTunnelStoreConfigured, readTunnelRecord } from "@/lib/tunnel-store";
 import { isT3PairingUrl } from "@/lib/tunnel-url";
 
 // /dev/t3 — bounce the browser straight into the live T3 remote-dev session.
@@ -31,17 +31,17 @@ interface TunnelSlotPayload {
 }
 
 async function getPairingRecord(): Promise<TunnelSlotPayload["data"]> {
-  // Direct same-process Blob read (Part B Phase 10): the previous
+  // Direct same-process store read (Part B Phase 10): the previous
   // implementation self-fetched /api/v1/tunnel-url over HTTP from a
   // Host-derived URL, trusting the request Host header for a server-side
   // fetch. The store read needs no Host at all.
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
+  if (!isTunnelStoreConfigured()) {
     return null;
   }
   try {
     return await readTunnelRecord("t3");
   } catch (err) {
-    // Fail-open holding page, but leave the real Blob cause in Vercel logs
+    // Fail-open holding page, but leave the real store cause in Vercel logs
     // so a broken store doesn't look like "no session published yet".
     console.error("[tunnel-url] dev/t3 store read failed", {
       error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),

@@ -100,18 +100,23 @@ export async function resolveDecisionBase(
   if (isUsableBase(envUrl)) {
     return envUrl;
   }
-  if (!env.BLOB_READ_WRITE_TOKEN) {
+  if (!isUsableBase(envUrl)) {
+    const { isTunnelStoreConfigured, readTunnelRecord } = await import(
+      "./tunnel-store"
+    );
+    if (!isTunnelStoreConfigured() && !env.BLOB_READ_WRITE_TOKEN) {
+      return undefined;
+    }
+    const resolved = await resolveTunnelUrl("decision", {
+      read: () => readTunnelRecord("decision"),
+      timeoutMs: TUNNEL_RESOLVE_BUDGET_MS,
+    });
+    if (resolved !== undefined && isTunnelUrl(resolved)) {
+      return resolved.replace(/\/+$/, "");
+    }
     return undefined;
   }
-  const { readTunnelRecord } = await import("./tunnel-blob");
-  const resolved = await resolveTunnelUrl("decision", {
-    read: () => readTunnelRecord("decision"),
-    timeoutMs: TUNNEL_RESOLVE_BUDGET_MS,
-  });
-  if (resolved !== undefined && isTunnelUrl(resolved)) {
-    return resolved.replace(/\/+$/, "");
-  }
-  return undefined;
+  return envUrl;
 }
 
 function buildMessages(

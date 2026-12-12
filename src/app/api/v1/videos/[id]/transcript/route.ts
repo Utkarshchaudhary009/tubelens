@@ -283,17 +283,21 @@ export async function handleTranscript(
     let ttsBase = getCachedTunnelUrl("transcript") ?? envUrl;
     const l0 = cacheGet<CachedTranscript>(cacheKey);
     if (l0 && !l0.stale) {
-      // Fresh hit: the fetcher below never runs — no Blob, no waterfall.
+      // Fresh hit: the fetcher below never runs — no store, no waterfall.
       ttsBase = isTunnelUrl(ttsBase) ? ttsBase : "";
-    } else if (!isTunnelUrl(ttsBase) && process.env.BLOB_READ_WRITE_TOKEN) {
-      const { readTunnelRecord } = await import("@/lib/tunnel-blob");
-      const resolved = await resolveTunnelUrl("transcript", {
-        envUrl,
-        read: () => readTunnelRecord("transcript"),
-        timeoutMs: TUNNEL_RESOLVE_BUDGET_MS,
-      });
-      if (resolved !== undefined) {
-        ttsBase = resolved;
+    } else if (!isTunnelUrl(ttsBase)) {
+      const { isTunnelStoreConfigured, readTunnelRecord } = await import(
+        "@/lib/tunnel-store"
+      );
+      if (isTunnelStoreConfigured()) {
+        const resolved = await resolveTunnelUrl("transcript", {
+          envUrl,
+          read: () => readTunnelRecord("transcript"),
+          timeoutMs: TUNNEL_RESOLVE_BUDGET_MS,
+        });
+        if (resolved !== undefined) {
+          ttsBase = resolved;
+        }
       }
     }
     if (isTunnelUrl(ttsBase)) {
