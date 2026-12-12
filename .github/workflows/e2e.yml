@@ -112,7 +112,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -s /tmp/e2e-result.md ]; then
-            gh pr review "${{ steps.pr.outputs.number }}" --comment --body-file /tmp/e2e-result.md
+            # GitHub caps a review body at 65536 chars; the agent report can be
+            # larger (detailed PASS tables). Post a truncated copy so a long
+            # report never fails this check; the full report stays in the logs.
+            BODY=/tmp/e2e-result-post.md
+            if [ "$(wc -c < /tmp/e2e-result.md)" -gt 60000 ]; then
+              head -c 60000 /tmp/e2e-result.md > "$BODY"
+              printf '\n\n---\n_Report truncated at 60000 bytes; full output is in the workflow logs._\n' >> "$BODY"
+            else
+              cp /tmp/e2e-result.md "$BODY"
+            fi
+            gh pr review "${{ steps.pr.outputs.number }}" --comment --body-file "$BODY"
           else
             gh pr review "${{ steps.pr.outputs.number }}" --comment --body "E2E agent did not produce a report. Check the workflow logs."
           fi
