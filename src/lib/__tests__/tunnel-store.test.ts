@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  clearTunnelRecordCache,
   isTunnelStoreConfigured,
   parseTunnelRecordValue,
+  readTunnelRecordCached,
+  setCachedTunnelRecord,
+  TUNNEL_POINTER_CACHE_TTL_MS,
   tunnelRedisKey,
+  writeTunnelRecord,
 } from "../tunnel-store";
 
 const RECORD = {
@@ -14,6 +19,7 @@ const RECORD = {
 let saved: Record<string, string | undefined> = {};
 
 beforeEach(() => {
+  clearTunnelRecordCache();
   saved = {
     KV_REST_API_URL: process.env.KV_REST_API_URL,
     KV_REST_API_TOKEN: process.env.KV_REST_API_TOKEN,
@@ -77,5 +83,102 @@ describe("tunnel-store", () => {
     expect(parseTunnelRecordValue("{not json")).toBeNull();
     expect(parseTunnelRecordValue({ url: "nope" })).toBeNull();
     expect(parseTunnelRecordValue(null)).toBeNull();
+  });
+});
+
+describe("tunnel-store pointer cache", () => {
+  const realFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    clearTunnelRecordCache();
+  });
+
+  function useRedis(): void {
+    process.env.KV_REST_API_URL = "https://example.upstash.io";
+    process.env.KV_REST_API_TOKEN = "token";
+  }
+
+  function stubRedis(result: unknown): () => number {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      // @upstash/redis sends every command through the REST pipeline shape.
+      return new Response(JSON.stringify([{ result }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    return () => calls;
+  }
+
+  test("serves a read from memory until the TTL expires", async () => {
+    useRedis();
+    const calls = stubRedis(JSON.stringify(RECORD));
+
+    expect(await readTunnelRecordCached("pybook", { now: () => 1000 })).toEqual(
+      RECORD,
+    );
+    expect(await readTunnelRecordCached("pybook", { now: () => 2000 })).toEqual(
+      RECORD,
+    );
+    expect(calls()).toBe(1);
+
+    const afterTtl = 1000 + TUNNEL_POINTER_CACHE_TTL_MS + 1;
+    expect(
+      await readTunnelRecordCached("pybook", { now: () => afterTtl }),
+    ).toEqual(RECORD);
+    expect(calls()).toBe(2);
+  });
+
+  test("caches a null pointer so an unpublished slot is not re-read", async () => {
+    useRedis();
+    const calls = stubRedis(null);
+
+    expect(await readTunnelRecordCached("afterlife")).toBeNull();
+    expect(await readTunnelRecordCached("afterlife")).toBeNull();
+    expect(calls()).toBe(1);
+  });
+
+  test("collapses concurrent cold reads into one backend call", async () => {
+    useRedis();
+    const calls = stubRedis(JSON.stringify(RECORD));
+
+    const [first, second] = await Promise.all([
+      readTunnelRecordCached("t3"),
+      readTunnelRecordCached("t3"),
+    ]);
+    expect(first).toEqual(RECORD);
+    expect(second).toEqual(RECORD);
+    expect(calls()).toBe(1);
+  });
+
+  test("a write refreshes the cache without a follow-up read", async () => {
+    useRedis();
+    stubRedis("OK");
+    await writeTunnelRecord("pybook", RECORD);
+
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw new Error("cache miss should not read the backend");
+    }) as unknown as typeof fetch;
+
+    expect(await readTunnelRecordCached("pybook")).toEqual(RECORD);
+    expect(calls).toBe(0);
+  });
+
+  test("setCachedTunnelRecord primes one slot immediately", async () => {
+    useRedis();
+    stubRedis(JSON.stringify(RECORD));
+    setCachedTunnelRecord("decision", RECORD, 5000);
+
+    expect(
+      await readTunnelRecordCached("decision", { now: () => 6000 }),
+    ).toEqual(RECORD);
+    // A different slot still reads through to the backend.
+    expect(await readTunnelRecordCached("pybook", { now: () => 6000 })).toEqual(
+      RECORD,
+    );
   });
 });
