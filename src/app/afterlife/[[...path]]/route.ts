@@ -2,7 +2,7 @@ import { type NextRequest, NextResponse } from "next/server";
 import { buildAfterlifeTarget } from "@/lib/afterlife";
 import { getRequestId } from "@/lib/envelope";
 import { errorResponse } from "@/lib/errors";
-import { readTunnelRecord } from "@/lib/tunnel-blob";
+import { isTunnelStoreConfigured, readTunnelRecord } from "@/lib/tunnel-store";
 
 // Stable entry point for the ephemeral Antra API (the cloned afterlife/
 // FastAPI service). The afterlife-tunnel GitHub Action publishes its current
@@ -27,7 +27,7 @@ async function redirectToAfterlife(req: NextRequest): Promise<NextResponse> {
       origin: req.headers.get("origin"),
     });
 
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
+  if (!isTunnelStoreConfigured()) {
     return unavailable();
   }
 
@@ -36,7 +36,7 @@ async function redirectToAfterlife(req: NextRequest): Promise<NextResponse> {
     const rec = await readTunnelRecord("afterlife");
     url = rec?.url ?? null;
   } catch (err) {
-    // Fail-typed, but keep the real Blob cause in Vercel logs.
+    // Fail-typed, but keep the real store cause in Vercel logs.
     console.error("[afterlife] store read failed", {
       requestId,
       error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),

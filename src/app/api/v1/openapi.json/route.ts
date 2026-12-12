@@ -1579,7 +1579,7 @@ export function buildOpenApiDocument() {
           responses: {
             200: {
               description:
-                "Stored tunnel record, or data:null when the slot is empty (or the Blob store is unconnected, with a blob_unconfigured warning).",
+                "Stored tunnel record, or data:null when the slot is empty (or no tunnel store is configured, with a blob_unconfigured warning).",
               content: {
                 "application/json": { schema: { $ref: envelopeRef } },
               },

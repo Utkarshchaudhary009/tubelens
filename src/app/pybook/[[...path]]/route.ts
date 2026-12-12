@@ -2,7 +2,7 @@ import { type NextRequest, NextResponse } from "next/server";
 import { getRequestId } from "@/lib/envelope";
 import { errorResponse } from "@/lib/errors";
 import { buildPybookTarget } from "@/lib/pybook";
-import { readTunnelRecord } from "@/lib/tunnel-blob";
+import { isTunnelStoreConfigured, readTunnelRecord } from "@/lib/tunnel-store";
 
 // Stable entry point for the ephemeral pybookapi FastAPI service. The
 // pybook-tunnel / remote-t3 GitHub Actions publish its current Cloudflare
@@ -28,7 +28,7 @@ async function redirectToPybook(req: NextRequest): Promise<NextResponse> {
       origin: req.headers.get("origin"),
     });
 
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
+  if (!isTunnelStoreConfigured()) {
     return unavailable();
   }
 
@@ -37,7 +37,7 @@ async function redirectToPybook(req: NextRequest): Promise<NextResponse> {
     const rec = await readTunnelRecord("pybook");
     url = rec?.url ?? null;
   } catch (err) {
-    // Fail-typed, but keep the real Blob cause in Vercel logs.
+    // Fail-typed, but keep the real store cause in Vercel logs.
     console.error("[pybook] store read failed", {
       requestId,
       error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
