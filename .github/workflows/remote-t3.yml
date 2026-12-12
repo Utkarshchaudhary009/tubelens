@@ -53,12 +53,18 @@
 # t3-state and `git apply work.patch` by hand. NEVER persisted in
 # plaintext: userdata/secrets/*, *-wal/-shm, userdata/logs/. The only
 # sqlite copies that leave the runner are the encrypted *.sqlite.enc
-# files (never the raw DBs).
+# files (never the raw DBs). Antigravity OAuth tokens + provider state
+# (~/.t3/userdata/providers/antigravity/*/{antigravity-acp,usage-home}
+# and ~/.gemini/antigravity-cli/*) are similarly archived and encrypted
+# with TUNNEL_UPDATE_TOKEN -> antigravity-auth.tar.enc in the private
+# antigravity-auth-enc artifact (1d) AND t3-antigravity-<run_number> cache
+# (restore-key prefix t3-antigravity-).
 #
-# SQLITE ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer doubles as the
-# openssl passphrase (no second secret to manage). Rotating
-# TUNNEL_UPDATE_TOKEN invalidates older *.sqlite.enc backups (decrypt
-# just fails fail-open -> fresh identity), which is safe. Short-lived
+# ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
+# doubles as the openssl passphrase for both *.sqlite.enc and
+# antigravity-auth.tar.enc (no second secret to manage). Rotating
+# TUNNEL_UPDATE_TOKEN invalidates older *.enc backups (decrypt just
+# fails fail-open -> fresh identity / re-login), which is safe. Short-lived
 # pairing tokens (~5min) are still re-minted fresh every run and are never
 # relied upon from the restored DB — only the 30d auth_sessions carry over.
 #
@@ -115,6 +121,7 @@ jobs:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -305,6 +312,136 @@ jobs:
           if [ ! -s "$HOME/.t3/userdata/statev2.sqlite" ]; then
             echo "::warning::No statev2.sqlite restored; T3 will re-import legacy state.sqlite and recent projects/threads will be missing."
           fi
+
+      # Best-effort restore of the previous run's encrypted Antigravity auth
+      # backup via cache (exact key t3-antigravity-<this run> misses; the
+      # t3-antigravity- prefix then matches the newest prior run). Fail-open:
+      # a miss falls through to the artifact download step below. Only the
+      # encrypted antigravity-auth.tar.enc ever enters cache — never plaintext.
+      - name: Restore encrypted antigravity auth (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.antigravity-restore/antigravity-auth.tar.enc
+          key: t3-antigravity-${{ github.run_number }}
+          restore-keys: |
+            t3-antigravity-
+
+      # Best-effort download of the previous run's encrypted Antigravity auth
+      # artifact when the cache missed. Fail-open (continue-on-error + decrypt
+      # never exits 1).
+      - name: Download encrypted antigravity auth backup (prior run artifact)
+        continue-on-error: true
+        env:
+          PAT_TOKEN: ${{ secrets.PAT }}
+          FALLBACK_TOKEN: ${{ github.token }}
+        run: |
+          DIR="$GITHUB_WORKSPACE/.antigravity-restore"
+          mkdir -p "$DIR" || true
+          if [ -s "$DIR/antigravity-auth.tar.enc" ]; then
+            echo "Cache already supplied antigravity-auth.tar.enc; skipping artifact download."
+            exit 0
+          fi
+          if [ -n "$PAT_TOKEN" ]; then
+            GH_TOKEN="$PAT_TOKEN"
+          else
+            GH_TOKEN="$FALLBACK_TOKEN"
+          fi
+          export GH_TOKEN
+          if [ -z "$GH_TOKEN" ]; then
+            echo "No token available; skipping antigravity auth artifact download (fail-open)."
+            exit 0
+          fi
+          ME="${{ github.run_id }}"
+          IDS="$(gh run list --workflow remote-t3.yml --limit 10 --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
+          for ID in $IDS; do
+            if [ "$ID" = "$ME" ]; then
+              continue
+            fi
+            if gh run download "$ID" -n antigravity-auth-enc -D "$DIR" 2>/dev/null \
+              && [ -s "$DIR/antigravity-auth.tar.enc" ]; then
+              echo "Downloaded antigravity-auth-enc from prior run $ID."
+              chmod 600 "$DIR/antigravity-auth.tar.enc" 2>/dev/null || true
+              exit 0
+            fi
+          done
+          echo "No prior antigravity-auth-enc artifact found; fresh Antigravity login will be needed (fail-open)."
+          exit 0
+
+      # Decrypt antigravity-auth.tar.enc (passphrase = TUNNEL_UPDATE_TOKEN) back
+      # to ~/.t3/userdata/providers/antigravity/ and ~/.gemini/antigravity-cli/
+      # BEFORE `t3 serve` starts. Fail-open: missing token/backup, corrupt
+      # archive, unsafe tar member, or decrypt failure just leaves Antigravity
+      # signed out — always `exit 0`.
+      - name: Restore encrypted antigravity auth
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: |
+          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
+          fi
+          umask 077
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "TUNNEL_UPDATE_TOKEN not set; skipping antigravity auth restore (fail-open)."
+            exit 0
+          fi
+          if ! command -v openssl >/dev/null 2>&1; then
+            echo "openssl missing; skipping antigravity auth restore (fail-open)."
+            exit 0
+          fi
+          ENC="$GITHUB_WORKSPACE/.antigravity-restore/antigravity-auth.tar.enc"
+          if [ ! -s "$ENC" ]; then
+            echo "No antigravity-auth.tar.enc backup; skipping restore (fail-open)."
+            exit 0
+          fi
+          TMP="$(mktemp /tmp/antigravity-auth-XXXXXX.tar.gz 2>/dev/null || echo /tmp/antigravity-auth.tar.gz)"
+          rm -f "$TMP"
+          if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$ENC" -out "$TMP" 2>/dev/null || [ ! -s "$TMP" ]; then
+            echo "antigravity-auth.tar.enc decrypt failed (wrong token or corrupt backup); skipping (fail-open)."
+            rm -f "$TMP"
+            exit 0
+          fi
+          if ! python3 - "$TMP" "$HOME" <<'EOF'
+          import os, stat, sys, tarfile
+          archive, home = sys.argv[1], sys.argv[2]
+          allowed_prefixes = (
+            ".t3/userdata/providers/antigravity/",
+            ".gemini/antigravity-cli/",
+            ".config/antigravity/",
+          )
+          try:
+            with tarfile.open(archive, "r:gz") as tf:
+              members = tf.getmembers()
+              if not members:
+                raise ValueError("empty archive")
+              for m in members:
+                name = m.name.lstrip("./") if m.name.startswith("./") else m.name
+                if m.name.startswith("/") or ".." in name.split("/") or not m.isfile():
+                  raise ValueError(f"unsafe or non-file tar entry: {m.name}")
+                if not any(name.startswith(p) for p in allowed_prefixes):
+                  raise ValueError(f"unexpected tar entry path: {m.name}")
+              for m in members:
+                name = m.name.lstrip("./") if m.name.startswith("./") else m.name
+                dest = os.path.join(home, name)
+                os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is None:
+                  continue
+                with src, open(dest, "wb") as dst:
+                  dst.write(src.read())
+                os.chmod(dest, stat.S_IRUSR | stat.S_IWUSR)
+                print(f"Restored {dest}")
+          except Exception as exc:
+            print(f"Invalid antigravity auth archive: {exc}")
+            sys.exit(1)
+          EOF
+          then
+            echo "Failed to validate/extract antigravity-auth.tar.gz; discarding (fail-open)."
+            rm -f "$TMP"
+            exit 0
+          fi
+          rm -f "$TMP"
+          chmod 700 "$HOME/.gemini" "$HOME/.gemini/antigravity-cli" "$HOME/.config/antigravity" "$HOME/.t3/userdata/providers" "$HOME/.t3/userdata/providers/antigravity" 2>/dev/null || true
+          echo "Restored encrypted Antigravity auth backup."
 
       # Best-effort recreate of t3 worktrees from the origin
       # backup/t3code/* branches saved by prior runs. Fail-open: missing
@@ -746,7 +883,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1033,6 +1170,121 @@ jobs:
             ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
             ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
           key: t3-sqlite-${{ github.run_number }}
+
+      # Snapshot Antigravity OAuth tokens + ACP/CLI auth state into a tar.gz
+      # encrypted with TUNNEL_UPDATE_TOKEN (reusing the same passphrase as
+      # sqlite backups; no second secret to manage). Validates token JSON
+      # before archiving so a 0-byte or `{"token":null}` clobber never
+      # overwrites a working backup. Only antigravity-auth.tar.enc leaves the
+      # runner — never plaintext tokens. Fail-open throughout.
+      - name: Save encrypted antigravity auth
+        id: antigravity_auth_enc
+        if: always()
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: |
+          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
+          fi
+          umask 077
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "TUNNEL_UPDATE_TOKEN not set; skipping encrypted antigravity auth backup (fail-open)."
+            exit 0
+          fi
+          if ! command -v openssl >/dev/null 2>&1; then
+            echo "openssl missing; skipping encrypted antigravity auth backup (fail-open)."
+            exit 0
+          fi
+          TMP="$(mktemp /tmp/antigravity-auth-save-XXXXXX.tar.gz 2>/dev/null || echo /tmp/antigravity-auth-save.tar.gz)"
+          OUT="$GITHUB_WORKSPACE/antigravity-auth.tar.enc"
+          rm -f "$TMP" "$OUT"
+          RC=0
+          python3 - "$HOME" "$TMP" <<'EOF' || RC=$?
+          import glob, json, os, sys, tarfile
+          home, archive = sys.argv[1], sys.argv[2]
+          patterns = [
+            ".t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token",
+            ".t3/userdata/providers/antigravity/*/antigravity-acp/settings.json",
+            ".t3/userdata/providers/antigravity/*/antigravity-acp/cache/acp-auth-state.json",
+            ".t3/userdata/providers/antigravity/*/antigravity-acp/jetski_state.pbtxt",
+            ".t3/userdata/providers/antigravity/*/usage-home/.gemini/antigravity-cli/antigravity-oauth-token",
+            ".t3/userdata/providers/antigravity/*/usage-home/.gemini/antigravity-cli/jetski_state.pbtxt",
+            ".t3/userdata/providers/antigravity/*/usage-home/.gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/antigravity-cli/jetski_state.pbtxt",
+            ".gemini/antigravity-cli/settings.json",
+            ".config/antigravity/plugin-secrets.json",
+          ]
+          def valid_oauth_token(path):
+            try:
+              with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+              tok = data.get("token") if isinstance(data, dict) else None
+              return isinstance(tok, dict) and bool(tok.get("refresh_token") or tok.get("access_token"))
+            except Exception:
+              return False
+          files = []
+          has_valid_token = False
+          for pat in patterns:
+            for full in sorted(glob.glob(os.path.join(home, pat))):
+              if not os.path.isfile(full) or os.path.getsize(full) == 0:
+                continue
+              if os.path.basename(full) == "antigravity-oauth-token":
+                if not valid_oauth_token(full):
+                  print(f"Skipping invalid/null token file: {full}")
+                  continue
+                has_valid_token = True
+              elif os.path.basename(full) == "plugin-secrets.json":
+                has_valid_token = True
+              rel = os.path.relpath(full, home)
+              if rel not in files:
+                files.append(rel)
+          if not has_valid_token or not files:
+            print("No valid Antigravity token found; skipping backup (preserving prior cache/artifact).")
+            sys.exit(2)
+          with tarfile.open(archive, "w:gz") as tf:
+            for rel in files:
+              tf.add(os.path.join(home, rel), arcname=rel, recursive=False)
+          print(f"Packaged {len(files)} Antigravity auth/state file(s).")
+          EOF
+          if [ "$RC" -ne 0 ]; then
+            rm -f "$TMP"
+            if [ "$RC" -eq 2 ]; then
+              exit 0
+            fi
+            echo "Antigravity auth archive creation failed; skipping backup (fail-open)."
+            exit 0
+          fi
+          if openssl enc -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$TMP" -out "$OUT" 2>/dev/null && [ -s "$OUT" ]; then
+            echo "Encrypted antigravity auth backup with openssl."
+          else
+            echo "Antigravity auth encrypt failed; skipping backup (fail-open)."
+            rm -f "$TMP" "$OUT"
+            exit 0
+          fi
+          rm -f "$TMP"
+          chmod 600 "$OUT"
+          mkdir -p "$GITHUB_WORKSPACE/.antigravity-restore" || true
+          cp "$OUT" "$GITHUB_WORKSPACE/.antigravity-restore/antigravity-auth.tar.enc" 2>/dev/null \
+            || echo "cache-path copy failed for antigravity-auth.tar.enc; artifact backup still uploaded (fail-open)."
+          chmod 600 "$GITHUB_WORKSPACE/.antigravity-restore/antigravity-auth.tar.enc" 2>/dev/null || true
+          echo "have=1" >> "$GITHUB_OUTPUT"
+
+      - name: Upload encrypted antigravity auth (private)
+        if: always() && steps.antigravity_auth_enc.outputs.have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-auth-enc
+          path: antigravity-auth.tar.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted antigravity auth to cache
+        if: always() && steps.antigravity_auth_enc.outputs.have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.antigravity-restore/antigravity-auth.tar.enc
+          key: t3-antigravity-${{ github.run_number }}
 
       # Start the next session only when this run passed the duplicate guard.
       # This keeps a yielding duplicate from spawning another duplicate.
