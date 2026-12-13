@@ -23,10 +23,12 @@ from app.tts import (
     resolve_lang,
 )
 from app.tts.audio import (
+    align_word_timings,
     crossfade_pcm,
     estimate_word_timings,
     normalize_pcm,
     parse_range_header,
+    slice_pcm_at_ms,
 )
 
 
@@ -204,6 +206,8 @@ def test_resolve_lang_defaults() -> None:
     # English audiobook read in an international timbre defaults to English
     assert resolve_lang("jf_alpha", "The midnight clock struck twelve.") == "en-us"
     assert resolve_lang("jf_alpha", "Hello", "ja") == "ja"
+    # Unsupported/noisy catalog metadata falls back cleanly instead of crashing espeak
+    assert resolve_lang("am_michael", "The midnight clock struck twelve.", "Danish") == "en-us"
 
 
 async def test_segment_cache_coalescing_and_eviction() -> None:
@@ -408,3 +412,221 @@ def test_websocket_live_mid_sentence_switch() -> None:
             assert audio1[:4] == b"RIFF"
 
             assert ws.receive_json() == {"type": "done"}
+
+
+def _build_test_pdf(
+    pages: list[list[str]],
+    *,
+    title: str = "Sample PDF Book",
+    outlines: list[tuple[str, int]] | None = None,
+) -> bytes:
+    """Create a minimal valid multi-page PDF with text lines and optional outline bookmarks."""
+    objects: list[bytes] = []
+
+    def _add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    def _esc(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    font_id = _add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    pages_placeholder_id = _add(b"")  # id = 2
+    page_ids: list[int] = []
+
+    for lines in pages:
+        stream_cmds = ["BT", "/F1 12 Tf", "72 720 Td", "16 TL"]
+        for idx, line in enumerate(lines):
+            if idx > 0:
+                stream_cmds.append("T*")
+            stream_cmds.append(f"({_esc(line)}) Tj")
+        stream_cmds.append("ET")
+        stream_bytes = "\n".join(stream_cmds).encode("latin-1")
+        content_id = _add(
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream"
+        )
+        page_id = _add(
+            f"<< /Type /Page /Parent {pages_placeholder_id} 0 R "
+            f"/MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 {font_id} 0 R >> >> "
+            f"/Contents {content_id} 0 R >>".encode("ascii")
+        )
+        page_ids.append(page_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[pages_placeholder_id - 1] = (
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+    )
+
+    outline_root_part = ""
+    if outlines:
+        outline_root_id = len(objects) + 1
+        item_ids = list(range(outline_root_id + 1, outline_root_id + 1 + len(outlines)))
+        _add(
+            f"<< /Type /Outlines /First {item_ids[0]} 0 R "
+            f"/Last {item_ids[-1]} 0 R /Count {len(outlines)} >>".encode("ascii")
+        )
+        for i, (bm_title, page_idx) in enumerate(outlines):
+            pid = page_ids[page_idx]
+            prev_s = f"/Prev {item_ids[i - 1]} 0 R " if i > 0 else ""
+            next_s = f"/Next {item_ids[i + 1]} 0 R " if i + 1 < len(item_ids) else ""
+            _add(
+                f"<< /Title ({_esc(bm_title)}) /Parent {outline_root_id} 0 R "
+                f"{prev_s}{next_s}/Dest [{pid} 0 R /XYZ 0 792 0] >>".encode("ascii")
+            )
+        outline_root_part = f" /Outlines {outline_root_id} 0 R"
+
+    info_id = _add(f"<< /Title ({_esc(title)}) >>".encode("ascii"))
+    catalog_id = _add(
+        f"<< /Type /Catalog /Pages {pages_placeholder_id} 0 R{outline_root_part} >>".encode("ascii")
+    )
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj_num, body in enumerate(objects, start=1):
+        offsets.append(buf.tell())
+        buf.write(f"{obj_num} 0 obj\n".encode("ascii"))
+        buf.write(body)
+        buf.write(b"\nendobj\n")
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(
+        f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R /Info {info_id} 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return buf.getvalue()
+
+
+def test_acoustic_alignment_and_full_sentence_prosody() -> None:
+    # Two spoken bursts separated by a quiet valley around 500 ms
+    sr = 24000
+    t1 = np.arange(int(sr * 0.45), dtype=np.float32) / sr
+    t2 = np.arange(int(sr * 0.45), dtype=np.float32) / sr
+    silence = np.zeros(int(sr * 0.12), dtype=np.float32)
+    pcm = np.concatenate([0.3 * np.sin(2 * np.pi * 300 * t1), silence, 0.3 * np.sin(2 * np.pi * 300 * t2)])
+
+    doc = build_script("Hello world.\n\nNew paragraph here.\n\nChapter 2\n\nFinal line.")
+    assert doc.sentences[0].is_paragraph_end is True
+    assert doc.sentences[0].pause_after_ms == 420
+    assert doc.sentences[1].pause_after_ms == 750
+
+    two_words = build_script("Alpha beta.").sentences[0].words
+    aligned = align_word_timings(two_words, pcm, sr, search_window_ms=180)
+    assert len(aligned) == 2
+    assert 430 <= aligned[0].end_ms <= 590
+    assert aligned[1].start_ms == aligned[0].end_ms
+
+    sliced = slice_pcm_at_ms(pcm, start_ms=aligned[1].start_ms, sample_rate=sr)
+    assert len(sliced) > 0 and len(sliced) < len(pcm)
+
+
+async def test_mid_sentence_switch_preserves_full_sentence_context() -> None:
+    app, backend = _make_test_app()
+    sentence = "The rain tapped softly against the library window."
+    created = await _call(
+        app,
+        "POST",
+        "/api/v1/tts/scripts",
+        json={"text": sentence},
+    )
+    sid = created.json()["script_id"]
+
+    sw = await _call(
+        app,
+        "POST",
+        "/api/v1/tts/switch",
+        json={
+            "script_id": sid,
+            "sentence_index": 0,
+            "word_index": 4,
+            "old_voice": "af_heart",
+            "new_voice": "bm_george",
+        },
+    )
+    assert sw.status_code == 200
+    # Backend must have been invoked with the FULL sentence text so Kokoro preserves prosody
+    assert backend.calls[-1][0] == sentence
+    assert backend.calls[-1][1] == "bm_george"
+    body = sw.json()
+    assert body["timings"][0]["index"] == 4
+    assert body["timings"][0]["start_ms"] == 0
+
+
+async def test_pdf_extraction_upload_and_work_ingest(monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf_bytes = _build_test_pdf(
+        [
+            ["Running Header", "This is a won-", "derful opening page.", "1"],
+            ["Running Header", "Second page keeps", "the story moving.", "2"],
+            ["Running Header", "Final chapter brings", "calm closure.", "3"],
+        ],
+        title="Midnight PDF",
+        outlines=[("Opening", 0), ("Closure", 2)],
+    )
+    extracted = extract_text_from_bytes(pdf_bytes, "pdf")
+    assert "wonderful opening page." in extracted
+    assert "Running Header" not in extracted
+    assert "## Opening" in extracted
+    assert "## Closure" in extracted
+
+    # Page range extraction
+    page2_only = extract_text_from_bytes(pdf_bytes, "pdf", page_start=2, page_end=2)
+    assert "Second page keeps the story moving." in page2_only
+    assert "opening page" not in page2_only
+
+    # Empty image-only PDF fails clearly
+    empty_pdf = _build_test_pdf([[]])
+    with pytest.raises(ValueError, match="no extractable text"):
+        extract_text_from_bytes(empty_pdf, "pdf")
+
+    # Upload endpoint + work_id extract endpoint
+    backend = FakeKokoroBackend()
+    tts = TTSService(backend=backend)
+    pdf_work = Work(
+        id="fakebook:99",
+        source="fakebook",
+        kind=Kind.book,
+        title="Midnight PDF",
+        language="en",
+        assets=[Asset(format="pdf", url="https://example.invalid/book.pdf")],
+    )
+    app = create_app(connectors=[FakeBookConnector([pdf_work])], tts_service=tts)
+
+    up = await _call(
+        app,
+        "POST",
+        "/api/v1/tts/scripts/upload?filename=midnight.pdf",
+        content=pdf_bytes,
+    )
+    assert up.status_code == 200
+    up_body = up.json()
+    assert up_body["title"] == "Midnight PDF"
+    assert len(up_body["chapters"]) >= 2
+
+    class _FakePdfResp:
+        status_code = 200
+        url = "https://example.invalid/book.pdf"
+        content = pdf_bytes
+
+    class _FakeClient:
+        async def get(self, url: str, timeout=None):  # type: ignore[no-untyped-def]
+            return _FakePdfResp()
+
+    monkeypatch.setattr("app.tts.router.get_client", lambda: _FakeClient())
+    ex = await _call(
+        app,
+        "POST",
+        "/api/v1/tts/extract",
+        json={"work_id": "fakebook:99", "page_start": 1, "page_end": 2},
+    )
+    assert ex.status_code == 200
+    ex_body = ex.json()
+    assert ex_body["format"] == "pdf"
+    assert ex_body["total_pages"] == 3
+    assert ex_body["pages_extracted"] == 2
+    assert "wonderful opening page." in ex_body["text"]

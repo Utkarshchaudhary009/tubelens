@@ -9,11 +9,13 @@ from .engine import (
 )
 from .text_pipeline import (
     ChapterSegment,
+    ExtractedPdf,
     ScriptDocument,
     ScriptStore,
     SentenceSegment,
     WordSpan,
     build_script,
+    extract_pdf_details,
     extract_text_from_bytes,
 )
 from .voices import (
@@ -28,6 +30,7 @@ __all__ = [
     "CANONICAL_VOICE_IDS",
     "SAMPLE_RATE",
     "ChapterSegment",
+    "ExtractedPdf",
     "KokoroOnnxBackend",
     "ScriptDocument",
     "ScriptStore",
@@ -41,6 +44,7 @@ __all__ = [
     "WordTiming",
     "build_script",
     "build_voice_catalog",
+    "extract_pdf_details",
     "extract_text_from_bytes",
     "resolve_lang",
     "voice_info_from_id",

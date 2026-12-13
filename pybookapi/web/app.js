@@ -598,7 +598,7 @@
                 : ""
             }
             ${
-              assets.some((a) => ["txt", "html", "htm", "xhtml", "epub"].includes((a.format || "").toLowerCase()))
+              assets.some((a) => ["txt", "html", "htm", "xhtml", "epub", "pdf"].includes((a.format || "").toLowerCase()))
                 ? `<a class="btn" href="/ui/tts.html?work_id=${encodeURIComponent(work.id)}">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M11 5 6 9H2v6h4l5 4V5zm4.5 3.5a5 5 0 0 1 0 7m2.8-9.8a9 9 0 0 1 0 12.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
                     Listen (Kokoro TTS)

@@ -15,10 +15,11 @@ from ..config import settings
 from .audio import (
     SAMPLE_RATE,
     WordTiming,
+    align_word_timings,
     crossfade_pcm,
     encode_audio,
-    estimate_word_timings,
     normalize_pcm,
+    slice_pcm_at_ms,
 )
 from .cache import SegmentCache
 from .text_pipeline import ScriptStore, WordSpan, normalize_text, tokenize_words
@@ -199,11 +200,25 @@ class KokoroOnnxBackend:
         return normalize_pcm(audio), int(sr)
 
 
+_SUPPORTED_KOKORO_LANGS = frozenset(
+    {"en-us", "en-gb", "es", "fr-fr", "hi", "it", "ja", "pt-br", "cmn"}
+)
+
+
+def normalize_supported_lang(requested_lang: str | None) -> str:
+    """Normalize a requested/metadata language to a supported Kokoro code or 'auto'."""
+    req = (requested_lang or "auto").strip().lower()
+    if not req or req == "auto":
+        return "auto"
+    mapped = _LANG_ALIASES.get(req, req)
+    return mapped if mapped in _SUPPORTED_KOKORO_LANGS else "auto"
+
+
 def resolve_lang(voice_id: str, text: str, requested_lang: str = "auto") -> str:
     """Resolve an espeak-ng language code for Kokoro from request, script, and voice."""
-    req = (requested_lang or "auto").strip().lower()
-    if req and req != "auto":
-        return _LANG_ALIASES.get(req, req)
+    norm = normalize_supported_lang(requested_lang)
+    if norm != "auto":
+        return norm
 
     if _KANA_RE.search(text):
         return "ja"
@@ -339,7 +354,7 @@ class TTSService:
                 encode_audio, pcm, sample_rate=sr, fmt=fmt_norm
             )
             dur_ms = round(len(pcm) * 1000 / sr) if sr > 0 else 0
-            timings = estimate_word_timings(word_spans, dur_ms)
+            timings = align_word_timings(word_spans, pcm, sr)
             item = SynthesizedAudio(
                 audio_bytes=audio_bytes,
                 content_type=ctype,
@@ -383,15 +398,70 @@ class TTSService:
             raise ValueError("sentence has no words")
         if from_word < 0 or from_word >= len(words):
             raise ValueError(f"from_word {from_word} out of range 0..{len(words) - 1}")
-        sliced_words = words[from_word:]
-        sliced_text = " ".join(w.text for w in sliced_words)
-        return await self.synthesize(
-            sliced_text,
+
+        full_text = " ".join(w.text for w in words)
+        if from_word == 0:
+            return await self.synthesize(
+                full_text,
+                voice=voice,
+                speed=speed,
+                lang=lang,
+                fmt=fmt,
+                words=words,
+            )
+
+        # Synthesize full sentence first so Kokoro keeps natural mid-sentence prosody and ending cadence
+        full = await self.synthesize(
+            full_text,
             voice=voice,
             speed=speed,
             lang=lang,
-            fmt=fmt,
-            words=sliced_words,
+            fmt="pcm",
+            words=words,
+        )
+        sr = full.sample_rate or SAMPLE_RATE
+        cut_ms = full.timings[from_word].start_ms if from_word < len(full.timings) else 0
+        sliced_pcm = slice_pcm_at_ms(full.pcm, start_ms=cut_ms, sample_rate=sr, fade_ms=10)
+        if sliced_pcm.size == 0:
+            sliced_words = words[from_word:]
+            return await self.synthesize(
+                " ".join(w.text for w in sliced_words),
+                voice=voice,
+                speed=speed,
+                lang=lang,
+                fmt=fmt,
+                words=sliced_words,
+            )
+
+        fmt_norm = fmt.lower()
+        audio_bytes, ctype = await asyncio.to_thread(
+            encode_audio, sliced_pcm, sample_rate=sr, fmt=fmt_norm
+        )
+        dur_ms = round(len(sliced_pcm) * 1000 / sr) if sr > 0 else 0
+        shifted_timings = [
+            WordTiming(
+                index=t.index,
+                word=t.word,
+                start_ms=max(0, t.start_ms - cut_ms),
+                end_ms=max(max(0, t.start_ms - cut_ms), min(dur_ms, t.end_ms - cut_ms)),
+            )
+            for t in full.timings[from_word:]
+        ]
+        if shifted_timings:
+            shifted_timings[0].start_ms = 0
+            shifted_timings[-1].end_ms = max(shifted_timings[-1].start_ms, dur_ms)
+
+        return SynthesizedAudio(
+            audio_bytes=audio_bytes,
+            content_type=ctype,
+            duration_ms=dur_ms,
+            sample_rate=sr,
+            voice=full.voice,
+            lang=full.lang,
+            fmt=fmt_norm,
+            timings=shifted_timings,
+            pcm=sliced_pcm,
+            cache_hit=full.cache_hit,
         )
 
     async def splice_mid_sentence(
@@ -406,7 +476,7 @@ class TTSService:
         fmt: str = "wav",
         crossfade_ms: int = 60,
     ) -> tuple[SynthesizedAudio, int]:
-        """Render words[:split_word] in old_voice and words[split_word:] in new_voice with crossfade."""
+        """Render full-sentence prosody in both voices and splice cleanly at split_word."""
         if not words:
             raise ValueError("sentence has no words")
         if split_word <= 0:
@@ -420,45 +490,54 @@ class TTSService:
             )
             return seg, seg.duration_ms
 
-        prefix_words = words[:split_word]
-        suffix_words = words[split_word:]
-        prefix_seg, suffix_seg = await asyncio.gather(
+        full_text = " ".join(w.text for w in words)
+        old_full, new_full = await asyncio.gather(
             self.synthesize(
-                " ".join(w.text for w in prefix_words),
+                full_text,
                 voice=old_voice,
                 speed=speed,
                 lang=lang,
                 fmt="pcm",
-                words=prefix_words,
+                words=words,
             ),
             self.synthesize(
-                " ".join(w.text for w in suffix_words),
+                full_text,
                 voice=new_voice,
                 speed=speed,
                 lang=lang,
                 fmt="pcm",
-                words=suffix_words,
+                words=words,
             ),
         )
-        sr = prefix_seg.sample_rate or SAMPLE_RATE
+        sr = old_full.sample_rate or SAMPLE_RATE
+        prefix_end_ms = old_full.timings[split_word - 1].end_ms
+        suffix_start_ms = new_full.timings[split_word].start_ms
+        prefix_pcm = slice_pcm_at_ms(
+            old_full.pcm, start_ms=0, end_ms=prefix_end_ms, sample_rate=sr, fade_ms=8
+        )
+        suffix_pcm = slice_pcm_at_ms(
+            new_full.pcm, start_ms=suffix_start_ms, sample_rate=sr, fade_ms=8
+        )
         combined_pcm = crossfade_pcm(
-            prefix_seg.pcm,
-            suffix_seg.pcm,
+            prefix_pcm,
+            suffix_pcm,
             sample_rate=sr,
             fade_ms=crossfade_ms,
         )
         audio_bytes, ctype = await asyncio.to_thread(
             encode_audio, combined_pcm, sample_rate=sr, fmt=fmt.lower()
         )
-        switched_at_ms = max(0, prefix_seg.duration_ms - min(crossfade_ms, prefix_seg.duration_ms))
+        prefix_dur_ms = round(len(prefix_pcm) * 1000 / sr) if sr > 0 else 0
+        switched_at_ms = max(0, prefix_dur_ms - min(crossfade_ms, prefix_dur_ms))
+        prefix_timings = old_full.timings[:split_word]
         shifted_suffix = [
             WordTiming(
                 index=t.index,
                 word=t.word,
-                start_ms=switched_at_ms + t.start_ms,
-                end_ms=switched_at_ms + t.end_ms,
+                start_ms=switched_at_ms + max(0, t.start_ms - suffix_start_ms),
+                end_ms=switched_at_ms + max(0, t.end_ms - suffix_start_ms),
             )
-            for t in suffix_seg.timings
+            for t in new_full.timings[split_word:]
         ]
         total_ms = round(len(combined_pcm) * 1000 / sr) if sr > 0 else 0
         merged = SynthesizedAudio(
@@ -467,11 +546,11 @@ class TTSService:
             duration_ms=total_ms,
             sample_rate=sr,
             voice=f"{old_voice}->{new_voice}",
-            lang=suffix_seg.lang,
+            lang=new_full.lang,
             fmt=fmt.lower(),
-            timings=[*prefix_seg.timings, *shifted_suffix],
+            timings=[*prefix_timings, *shifted_suffix],
             pcm=combined_pcm,
-            cache_hit=prefix_seg.cache_hit and suffix_seg.cache_hit,
+            cache_hit=old_full.cache_hit and new_full.cache_hit,
         )
         return merged, switched_at_ms
 

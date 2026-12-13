@@ -16,21 +16,22 @@ from ..errors import APIError, is_public_url
 from ..http import get_client
 from ..service import SearchService
 from .audio import AUDIO_CONTENT_TYPES, WordTiming, encode_audio, parse_range_header
-from .engine import SynthesizedAudio, TTSService
+from .engine import SynthesizedAudio, TTSService, normalize_supported_lang
 from .text_pipeline import (
     ScriptDocument,
     SentenceSegment,
     WordSpan,
     build_script,
+    extract_pdf_details,
     extract_text_from_bytes,
     tokenize_words,
 )
 from .voices import VoiceInfo
 
 AudioFmt = Literal["wav", "opus", "mp3", "pcm"]
-_INGEST_TIMEOUT = httpx.Timeout(20.0, connect=8.0)
-_MAX_BOOK_BYTES = 8 * 1024 * 1024
-_SUPPORTED_BOOK_FORMATS = ("txt", "html", "htm", "xhtml", "epub")
+_INGEST_TIMEOUT = httpx.Timeout(25.0, connect=8.0)
+_MAX_BOOK_BYTES = 16 * 1024 * 1024
+_SUPPORTED_BOOK_FORMATS = ("epub", "txt", "html", "htm", "xhtml", "pdf")
 
 
 class SpeakRequest(BaseModel):
@@ -47,6 +48,27 @@ class ScriptCreateRequest(BaseModel):
     asset_index: int | None = Field(default=None, ge=0)
     title: str | None = Field(default=None, max_length=200)
     language: str = "auto"
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+
+
+class ExtractRequest(BaseModel):
+    work_id: str
+    asset_index: int | None = Field(default=None, ge=0)
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+
+
+class ExtractResponse(BaseModel):
+    work_id: str
+    title: str
+    format: str
+    language: str
+    total_pages: int | None = None
+    pages_extracted: int | None = None
+    chapters: list[str] = Field(default_factory=list)
+    characters: int
+    text: str
 
 
 class SwitchRequest(BaseModel):
@@ -84,6 +106,7 @@ class TimingsResponse(BaseModel):
     voice: str
     lang: str
     duration_ms: int
+    pause_after_ms: int = 160
     cache_hit: bool
     timings: list[WordTiming]
 
@@ -180,12 +203,12 @@ async def _synthesize_catch(coro: Any) -> SynthesizedAudio:
         raise APIError(500, "tts_encoding_error", str(exc)) from exc
 
 
-async def _fetch_book_text(
+async def _fetch_book_asset_bytes(
     request: Request,
     *,
     work_id: str,
     asset_index: int | None,
-) -> tuple[str, str, str]:
+) -> tuple[bytes, str, str, str]:
     service: SearchService | None = getattr(request.app.state, "service", None)
     if service is None:
         raise APIError(503, "search_unavailable", "book search service is unavailable")
@@ -218,8 +241,8 @@ async def _fetch_book_text(
             raise APIError(
                 400,
                 "unsupported_book_format",
-                f"{work_id} has no txt, html, or epub asset for TTS",
-                "pass raw text or pick a work with a text/epub asset",
+                f"{work_id} has no txt, html, epub, or pdf asset for TTS",
+                "pass raw text or pick a work with a text/epub/pdf asset",
             )
     if chosen_idx >= len(work.assets):
         raise APIError(
@@ -235,7 +258,7 @@ async def _fetch_book_text(
             400,
             "unsupported_book_format",
             f"asset format {asset.format!r} is not supported for TTS",
-            "supported formats: txt, html, epub",
+            "supported formats: txt, html, epub, pdf",
         )
     if not is_public_url(asset.url):
         raise APIError(400, "unsafe_asset_url", "asset URL is not a public http(s) URL")
@@ -259,9 +282,43 @@ async def _fetch_book_text(
             f"upstream returned HTTP {resp.status_code}",
             "open the work source page or paste text directly",
         )
-    raw = resp.content[:_MAX_BOOK_BYTES]
-    text = extract_text_from_bytes(raw, asset.format)
-    return text, work.title, (work.language or "auto")
+    return resp.content[:_MAX_BOOK_BYTES], asset.format.lower(), work.title, (work.language or "auto")
+
+
+def _extract_readable_book(
+    raw: bytes,
+    fmt: str,
+    *,
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> tuple[str, int | None, int | None, str | None, list[str]]:
+    if page_start is not None and page_end is not None and page_end < page_start:
+        raise APIError(400, "invalid_request", "page_end must be >= page_start")
+    try:
+        if fmt == "pdf":
+            pdf = extract_pdf_details(raw, page_start=page_start, page_end=page_end)
+            return pdf.text, pdf.total_pages, pdf.pages_extracted, pdf.title, pdf.chapters
+        text = extract_text_from_bytes(raw, fmt, page_start=page_start, page_end=page_end)
+        return text, None, None, None, []
+    except ValueError as exc:
+        raise APIError(400, "book_extract_error", str(exc)) from exc
+
+
+async def _fetch_book_text(
+    request: Request,
+    *,
+    work_id: str,
+    asset_index: int | None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> tuple[str, str, str]:
+    raw, fmt, title, lang = await _fetch_book_asset_bytes(
+        request, work_id=work_id, asset_index=asset_index
+    )
+    text, _, _, pdf_title, _ = _extract_readable_book(
+        raw, fmt, page_start=page_start, page_end=page_end
+    )
+    return text, (title or pdf_title or "Untitled"), lang
 
 
 def create_tts_router() -> APIRouter:
@@ -338,6 +395,26 @@ def create_tts_router() -> APIRouter:
             },
         )
 
+    @router.post("/extract", response_model=ExtractResponse)
+    async def extract_book_text(request: Request, payload: ExtractRequest) -> ExtractResponse:
+        raw, fmt, title, lang = await _fetch_book_asset_bytes(
+            request, work_id=payload.work_id, asset_index=payload.asset_index
+        )
+        text, total_pages, pages_extracted, pdf_title, chapters = _extract_readable_book(
+            raw, fmt, page_start=payload.page_start, page_end=payload.page_end
+        )
+        return ExtractResponse(
+            work_id=payload.work_id,
+            title=title or pdf_title or "Untitled",
+            format=fmt,
+            language=lang,
+            total_pages=total_pages,
+            pages_extracted=pages_extracted,
+            chapters=chapters,
+            characters=len(text),
+            text=text,
+        )
+
     @router.post("/scripts", response_model=ScriptDocument)
     async def create_script(request: Request, payload: ScriptCreateRequest) -> ScriptDocument:
         tts = _get_tts(request)
@@ -353,17 +430,63 @@ def create_tts_router() -> APIRouter:
                     "send non-empty text or a valid pybookapi work_id",
                 )
             text, work_title, work_lang = await _fetch_book_text(
-                request, work_id=payload.work_id, asset_index=payload.asset_index
+                request,
+                work_id=payload.work_id,
+                asset_index=payload.asset_index,
+                page_start=payload.page_start,
+                page_end=payload.page_end,
             )
             title = title or work_title
             if language == "auto" and work_lang:
-                language = work_lang
+                language = normalize_supported_lang(work_lang)
         try:
             doc = build_script(
                 text,
                 title=title or "Untitled",
                 language=language,
                 work_id=payload.work_id,
+            )
+        except ValueError as exc:
+            raise APIError(400, "invalid_request", str(exc)) from exc
+        return tts.scripts.put(doc)
+
+    @router.post("/scripts/upload", response_model=ScriptDocument)
+    async def upload_script_file(
+        request: Request,
+        filename: str = Query("book.pdf", min_length=1, max_length=200),
+        title: str | None = Query(None, max_length=200),
+        language: str = Query("auto"),
+        page_start: int | None = Query(None, ge=1),
+        page_end: int | None = Query(None, ge=1),
+    ) -> ScriptDocument:
+        tts = _get_tts(request)
+        raw = await request.body()
+        if not raw:
+            raise APIError(400, "invalid_request", "uploaded file body is empty")
+        if len(raw) > _MAX_BOOK_BYTES:
+            raise APIError(
+                413,
+                "file_too_large",
+                f"uploaded file exceeds {_MAX_BOOK_BYTES // (1024 * 1024)} MB limit",
+                "use page_start/page_end or split the PDF into smaller sections",
+            )
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext not in _SUPPORTED_BOOK_FORMATS:
+            raise APIError(
+                400,
+                "unsupported_book_format",
+                f"file extension {ext!r} is not supported",
+                "supported extensions: txt, html, epub, pdf",
+            )
+        text, _, _, pdf_title, _ = _extract_readable_book(
+            raw, ext, page_start=page_start, page_end=page_end
+        )
+        stem = filename.rsplit(".", 1)[0].strip() or "Uploaded Book"
+        try:
+            doc = build_script(
+                text,
+                title=title or pdf_title or stem,
+                language=language,
             )
         except ValueError as exc:
             raise APIError(400, "invalid_request", str(exc)) from exc
@@ -419,6 +542,7 @@ def create_tts_router() -> APIRouter:
             voice=seg.voice,
             lang=seg.lang,
             duration_ms=seg.duration_ms,
+            pause_after_ms=sent.pause_after_ms,
             cache_hit=seg.cache_hit,
             timings=seg.timings,
         )
@@ -451,7 +575,10 @@ def create_tts_router() -> APIRouter:
         return _audio_response(
             request,
             seg,
-            extra_headers={"X-From-Word": str(from_word)},
+            extra_headers={
+                "X-From-Word": str(from_word),
+                "X-Pause-After-Ms": str(sent.pause_after_ms),
+            },
         )
 
     @router.post("/switch", response_model=SwitchResponse)
@@ -591,7 +718,8 @@ def create_tts_router() -> APIRouter:
                 sr = seg.sample_rate
                 pcms.append(seg.pcm)
                 if idx + 1 < stop_idx:
-                    pcms.append(np.zeros(int(sr * 0.22), dtype=np.float32))
+                    pause_s = max(0.05, sent.pause_after_ms / 1000.0)
+                    pcms.append(np.zeros(int(sr * pause_s), dtype=np.float32))
             merged = np.concatenate(pcms) if pcms else np.zeros(0, dtype=np.float32)
             wav_bytes, ctype = encode_audio(merged, sample_rate=sr, fmt="wav")
             return StreamingResponse(
@@ -621,6 +749,7 @@ def create_tts_router() -> APIRouter:
                             "voice": seg.voice,
                             "lang": seg.lang,
                             "duration_ms": seg.duration_ms,
+                            "pause_after_ms": sent.pause_after_ms,
                             "sample_rate": seg.sample_rate,
                             "format": seg.fmt,
                             "cache_hit": seg.cache_hit,
@@ -695,6 +824,7 @@ def create_tts_router() -> APIRouter:
                         "voice": seg.voice,
                         "lang": seg.lang,
                         "duration_ms": seg.duration_ms,
+                        "pause_after_ms": sent.pause_after_ms,
                         "sample_rate": seg.sample_rate,
                         "format": seg.fmt,
                         "switched": switched and idx == start_sentence,

@@ -7,6 +7,8 @@
   const voiceLangEl = document.getElementById("voice-lang");
   const bookQueryEl = document.getElementById("book-query");
   const bookLoadBtn = document.getElementById("book-load-btn");
+  const bookFileInput = document.getElementById("book-file-input");
+  const bookUploadBtn = document.getElementById("book-upload-btn");
   const scriptTextEl = document.getElementById("script-text");
   const prepareBtn = document.getElementById("prepare-btn");
   const playBtn = document.getElementById("play-btn");
@@ -25,11 +27,13 @@
   let playing = false;
   let ws = null;
   let audioCtx = null;
-  let activeSource = null;
+  let activeSources = [];
+  let scheduledChunks = [];
+  let nextScheduleTime = 0;
+  let decodeChain = Promise.resolve();
   let pendingMeta = null;
-  let queue = [];
-  let isDecoding = false;
   let highlightTimer = null;
+  let streamEpoch = 0;
   let httpSessionId = 0;
 
   function ensureAudioCtx() {
@@ -250,10 +254,10 @@
         return;
       }
       const match = (data.results || []).find((w) =>
-        (w.assets || []).some((a) => ["txt", "html", "htm", "xhtml", "epub"].includes((a.format || "").toLowerCase()))
+        (w.assets || []).some((a) => ["txt", "html", "htm", "xhtml", "epub", "pdf"].includes((a.format || "").toLowerCase()))
       );
       if (!match) {
-        statusText.textContent = "No book with txt/html/epub asset found for that query.";
+        statusText.textContent = "No book with txt/html/epub/pdf asset found for that query.";
         return;
       }
       await ingestWorkId(match.id, match.title);
@@ -262,78 +266,123 @@
     }
   }
 
+  async function uploadBookFile(file) {
+    if (!file) return;
+    statusText.textContent = `Extracting "${file.name}"...`;
+    try {
+      const res = await fetch(`/api/v1/tts/scripts/upload?filename=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        body: file,
+      });
+      const script = await res.json();
+      if (!res.ok) {
+        statusText.textContent = `Upload failed: ${extractError(script, res.status)}`;
+        return;
+      }
+      currentScript = script;
+      currentSentence = 0;
+      currentWord = 0;
+      scriptTextEl.value = script.sentences.slice(0, 12).map((s) => s.text).join(" ");
+      renderScript();
+      statusText.textContent = `Extracted "${script.title}": ${script.chapters.length} chapters, ${script.sentences.length} sentences.`;
+    } catch (err) {
+      statusText.textContent = `Upload failed: ${err.message || err}`;
+    }
+  }
+
   function clearPlaybackQueue(stopWs = true) {
     httpSessionId += 1;
-    queue = [];
+    streamEpoch += 1;
+    scheduledChunks = [];
+    nextScheduleTime = 0;
     if (highlightTimer) {
       cancelAnimationFrame(highlightTimer);
       highlightTimer = null;
     }
-    if (activeSource) {
-      try { activeSource.stop(); } catch (_) {}
-      activeSource = null;
+    for (const src of activeSources) {
+      try { src.stop(); } catch (_) {}
     }
+    activeSources = [];
     if (stopWs && ws) {
       try { ws.close(); } catch (_) {}
       ws = null;
     }
   }
 
-  async function playNextInQueue() {
-    if (isDecoding || !playing || queue.length === 0) return;
-    isDecoding = true;
-    const item = queue.shift();
-    try {
+  function startHighlightLoop(epoch) {
+    if (highlightTimer) return;
+    const tick = () => {
+      if (!playing || epoch !== streamEpoch || !audioCtx) {
+        highlightTimer = null;
+        return;
+      }
+      const now = audioCtx.currentTime;
+      while (scheduledChunks.length > 1 && now > scheduledChunks[0].endTime) {
+        scheduledChunks.shift();
+      }
+      const chunk = scheduledChunks[0];
+      if (chunk && now >= chunk.startTime) {
+        const elapsedMs = (now - chunk.startTime) * 1000;
+        let nextSent = chunk.meta.sentence_index;
+        let nextWord = currentWord;
+        for (const t of chunk.timings) {
+          if (elapsedMs >= t.start_ms && elapsedMs <= t.end_ms) {
+            nextWord = t.index;
+            break;
+          }
+          if (elapsedMs > t.end_ms) {
+            nextWord = t.index;
+          }
+        }
+        if (nextSent !== currentSentence || nextWord !== currentWord) {
+          currentSentence = nextSent;
+          currentWord = nextWord;
+          highlightPosition();
+        }
+        statusText.textContent = `Streaming S${chunk.meta.sentence_index} in ${chunk.meta.voice} (${chunk.meta.lang})`;
+      }
+      highlightTimer = requestAnimationFrame(tick);
+    };
+    highlightTimer = requestAnimationFrame(tick);
+  }
+
+  function enqueueAudioChunk(meta, bytes) {
+    const epoch = streamEpoch;
+    decodeChain = decodeChain.then(async () => {
+      if (!playing || epoch !== streamEpoch) return;
       ensureAudioCtx();
-      const audioBuf = await audioCtx.decodeAudioData(item.bytes.slice(0));
-      if (!playing) return;
+      const audioBuf = await audioCtx.decodeAudioData(bytes.slice(0));
+      if (!playing || epoch !== streamEpoch) return;
       const src = audioCtx.createBufferSource();
       const gain = audioCtx.createGain();
       src.buffer = audioBuf;
       src.connect(gain);
       gain.connect(audioCtx.destination);
-      const now = audioCtx.currentTime;
-      if (item.meta.switched) {
-        gain.gain.setValueAtTime(0.05, now);
-        gain.gain.linearRampToValueAtTime(1.0, now + 0.06);
+      const startTime = Math.max(audioCtx.currentTime + 0.015, nextScheduleTime || 0);
+      const pauseSec = Math.max(0.04, (meta.pause_after_ms ?? 160) / 1000);
+      nextScheduleTime = startTime + audioBuf.duration + pauseSec;
+      if (meta.switched) {
+        gain.gain.setValueAtTime(0.05, startTime);
+        gain.gain.linearRampToValueAtTime(1.0, startTime + 0.05);
       }
-      activeSource = src;
-      const startedAt = performance.now();
-      const timings = item.meta.timings || [];
-      currentSentence = item.meta.sentence_index;
-      if (timings.length) currentWord = timings[0].index;
-      highlightPosition();
-      statusText.textContent = `Streaming S${currentSentence} in ${item.meta.voice} (${item.meta.lang})`;
-
-      const tick = () => {
-        if (!playing || activeSource !== src) return;
-        const elapsed = performance.now() - startedAt;
-        for (const t of timings) {
-          if (elapsed >= t.start_ms && elapsed <= t.end_ms) {
-            if (currentWord !== t.index) {
-              currentWord = t.index;
-              highlightPosition();
-            }
-            break;
-          }
-        }
-        highlightTimer = requestAnimationFrame(tick);
+      activeSources.push(src);
+      src.onended = () => {
+        activeSources = activeSources.filter((s) => s !== src);
       };
-      highlightTimer = requestAnimationFrame(tick);
-
-      await new Promise((resolve) => {
-        src.onended = resolve;
-        src.start();
+      const timings = meta.timings || [];
+      scheduledChunks.push({
+        meta,
+        timings,
+        startTime,
+        endTime: startTime + audioBuf.duration,
       });
-      if (activeSource === src) activeSource = null;
-    } catch (err) {
-      statusText.textContent = `Audio decode error: ${err.message || err}`;
-    } finally {
-      isDecoding = false;
-      if (playing && queue.length > 0) {
-        playNextInQueue();
+      src.start(startTime);
+      startHighlightLoop(epoch);
+    }).catch((err) => {
+      if (playing && epoch === streamEpoch) {
+        statusText.textContent = `Audio decode error: ${err.message || err}`;
       }
-    }
+    });
   }
 
   async function streamViaHttp(fromSentence = 0, fromWord = 0, switched = false) {
@@ -357,19 +406,19 @@
       }
       const bytes = await audioRes.arrayBuffer();
       const timJson = timRes.ok ? await timRes.json() : { timings: [], lang: "en-us", duration_ms: 0 };
-      queue.push({
-        meta: {
+      enqueueAudioChunk(
+        {
           sentence_index: idx,
           from_word: fw,
           voice,
           lang: timJson.lang || "en-us",
           duration_ms: timJson.duration_ms || 0,
+          pause_after_ms: timJson.pause_after_ms ?? 160,
           switched: switched && idx === fromSentence,
           timings: timJson.timings || [],
         },
-        bytes,
-      });
-      playNextInQueue();
+        bytes
+      );
     }
   }
 
@@ -413,9 +462,8 @@
           statusText.textContent = "Stream complete.";
         }
       } else if (ev.data instanceof ArrayBuffer && pendingMeta) {
-        queue.push({ meta: pendingMeta, bytes: ev.data });
+        enqueueAudioChunk(pendingMeta, ev.data);
         pendingMeta = null;
-        playNextInQueue();
       }
     };
     ws.onerror = () => {
@@ -431,6 +479,15 @@
 
   prepareBtn.addEventListener("click", prepareScript);
   bookLoadBtn.addEventListener("click", loadBookFromSearch);
+  if (bookUploadBtn && bookFileInput) {
+    bookUploadBtn.addEventListener("click", () => bookFileInput.click());
+    bookFileInput.addEventListener("change", () => {
+      if (bookFileInput.files && bookFileInput.files[0]) {
+        uploadBookFile(bookFileInput.files[0]);
+        bookFileInput.value = "";
+      }
+    });
+  }
   playBtn.addEventListener("click", () => startStream(currentSentence, currentWord));
   stopBtn.addEventListener("click", () => {
     playing = false;

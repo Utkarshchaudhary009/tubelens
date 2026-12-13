@@ -83,6 +83,8 @@
           <div class="row" style="margin-bottom:10px;">
             <input id="book-query" class="input" style="flex:1;" placeholder="Optional: search book in pybookapi (e.g. Frankenstein)" />
             <button id="book-load-btn" class="btn" type="button">Load Book</button>
+            <input id="book-file-input" type="file" accept=".pdf,.epub,.txt,.html,.htm,.xhtml" hidden />
+            <button id="book-upload-btn" class="btn" type="button">Upload PDF/EPUB/TXT</button>
           </div>
           <textarea id="script-text">The rain tapped softly against the library window as the old clock struck midnight. Across the room, a leather-bound volume lay open on the oak desk, its pages still warm from the reading lamp. Halfway through this very sentence, tap another narrator voice, and the story continues seamlessly from the exact word you are hearing.</textarea>
           <div class="row" style="margin-top:10px;">
@@ -100,6 +102,6 @@
         </section>
       </div>
     </main>
-    <script src="./tts.js?v=2"></script>
+    <script src="./tts.js?v=3"></script>
   </body>
 </html>

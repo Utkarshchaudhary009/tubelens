@@ -21,6 +21,7 @@ AUDIO_CONTENT_TYPES: dict[str, str] = {
 }
 _PUNCT_PAUSE_RE = re.compile(r"[,;:—–\-]$")
 _END_PAUSE_RE = re.compile(r"[.!?…。！？]$")
+_VOWEL_GROUP_RE = re.compile(r"[aeiouyáéíóúàèìòùâêîôûäëïöü]+", re.IGNORECASE)
 
 
 class WordTiming(BaseModel):
@@ -57,7 +58,7 @@ def crossfade_pcm(
     sample_rate: int = SAMPLE_RATE,
     fade_ms: int = 60,
 ) -> np.ndarray:
-    """Join two PCM clips with a linear crossfade at the boundary."""
+    """Join two PCM clips with a cosine crossfade at the boundary."""
     a = np.asarray(prefix, dtype=np.float32).reshape(-1)
     b = np.asarray(suffix, dtype=np.float32).reshape(-1)
     if a.size == 0:
@@ -67,24 +68,29 @@ def crossfade_pcm(
     fade = min(int(sample_rate * max(0, fade_ms) / 1000), a.size, b.size)
     if fade <= 1:
         return np.concatenate([a, b])
-    t = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-    blend = a[-fade:] * (1.0 - t) + b[:fade] * t
+    theta = np.linspace(0.0, np.pi * 0.5, fade, dtype=np.float32)
+    fade_out = np.cos(theta)
+    fade_in = np.sin(theta)
+    blend = a[-fade:] * fade_out + b[:fade] * fade_in
     return np.concatenate([a[:-fade], blend, b[fade:]])
 
 
+def _word_acoustic_weight(text: str) -> float:
+    alnum = sum(1 for ch in text if ch.isalnum())
+    syllables = len(_VOWEL_GROUP_RE.findall(text))
+    base = max(1.6, syllables * 1.45 + alnum * 0.45 + 0.8)
+    if _END_PAUSE_RE.search(text):
+        base += 2.6
+    elif _PUNCT_PAUSE_RE.search(text):
+        base += 1.6
+    return base
+
+
 def estimate_word_timings(words: list[WordSpan], duration_ms: int) -> list[WordTiming]:
-    """Estimate monotonic word timings across duration_ms weighted by word length & pauses."""
+    """Estimate monotonic word timings across duration_ms weighted by syllables & pauses."""
     if not words or duration_ms <= 0:
         return []
-    weights: list[float] = []
-    for word in words:
-        alnum = sum(1 for ch in word.text if ch.isalnum())
-        base = max(1.5, float(alnum) + 1.0)
-        if _END_PAUSE_RE.search(word.text):
-            base += 2.5
-        elif _PUNCT_PAUSE_RE.search(word.text):
-            base += 1.5
-        weights.append(base)
+    weights = [_word_acoustic_weight(word.text) for word in words]
 
     total_w = sum(weights)
     timings: list[WordTiming] = []
@@ -103,6 +109,108 @@ def estimate_word_timings(words: list[WordSpan], duration_ms: int) -> list[WordT
             )
         )
     return timings
+
+
+def align_word_timings(
+    words: list[WordSpan],
+    pcm: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    *,
+    search_window_ms: int = 160,
+) -> list[WordTiming]:
+    """Align word boundaries to local acoustic energy valleys in the synthesized PCM."""
+    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    duration_ms = round(arr.size * 1000 / sample_rate) if sample_rate > 0 else 0
+    prior = estimate_word_timings(words, duration_ms)
+    if len(prior) <= 1 or arr.size == 0 or sample_rate <= 0:
+        return prior
+
+    hop = max(1, int(sample_rate * 0.01))  # 10 ms frames
+    n_frames = arr.size // hop
+    if n_frames < 4:
+        return prior
+    trimmed = arr[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(np.square(trimmed), axis=1))
+    # Smooth slightly with 3-frame moving average to avoid single-sample dips
+    if n_frames >= 3:
+        kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
+        rms = np.convolve(rms, kernel, mode="same")
+
+    boundaries_ms: list[int] = [0]
+    min_word_ms = 65
+    for idx in range(1, len(prior)):
+        expected_ms = prior[idx].start_ms
+        prev_ms = boundaries_ms[-1] + min_word_ms
+        remaining_words = len(prior) - idx
+        max_ms = max(prev_ms, duration_ms - remaining_words * min_word_ms)
+        lo_ms = max(prev_ms, expected_ms - search_window_ms)
+        hi_ms = min(max_ms, expected_ms + search_window_ms)
+        if hi_ms <= lo_ms:
+            boundaries_ms.append(min(max_ms, max(prev_ms, expected_ms)))
+            continue
+        f_lo = max(0, min(n_frames - 1, lo_ms // 10))
+        f_hi = max(f_lo + 1, min(n_frames, (hi_ms // 10) + 1))
+        segment = rms[f_lo:f_hi]
+        best_frame = f_lo + int(np.argmin(segment))
+        snapped_ms = max(prev_ms, min(max_ms, best_frame * 10))
+        boundaries_ms.append(snapped_ms)
+    boundaries_ms.append(duration_ms)
+
+    return [
+        WordTiming(
+            index=word.index,
+            word=word.text,
+            start_ms=boundaries_ms[idx],
+            end_ms=max(boundaries_ms[idx], boundaries_ms[idx + 1]),
+        )
+        for idx, word in enumerate(words)
+    ]
+
+
+def _nearest_zero_crossing(arr: np.ndarray, target_sample: int, radius: int) -> int:
+    if arr.size <= 1:
+        return max(0, min(target_sample, arr.size))
+    lo = max(1, target_sample - radius)
+    hi = min(arr.size - 1, target_sample + radius)
+    if hi <= lo:
+        return max(0, min(target_sample, arr.size))
+    window = arr[lo : hi + 1]
+    crossings = np.where((window[:-1] <= 0.0) & (window[1:] >= 0.0) | (window[:-1] >= 0.0) & (window[1:] <= 0.0))[0]
+    if crossings.size == 0:
+        # Fall back to minimum absolute amplitude sample
+        return lo + int(np.argmin(np.abs(window)))
+    candidates = lo + crossings
+    return int(candidates[int(np.argmin(np.abs(candidates - target_sample)))])
+
+
+def slice_pcm_at_ms(
+    pcm: np.ndarray,
+    *,
+    start_ms: int = 0,
+    end_ms: int | None = None,
+    sample_rate: int = SAMPLE_RATE,
+    fade_ms: int = 10,
+) -> np.ndarray:
+    """Slice PCM on a zero-crossing near start_ms..end_ms with click-free edge fades."""
+    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return arr
+    radius = int(sample_rate * 0.008)
+    raw_start = max(0, min(arr.size, int(start_ms * sample_rate / 1000)))
+    raw_end = arr.size if end_ms is None else max(raw_start, min(arr.size, int(end_ms * sample_rate / 1000)))
+    s_idx = 0 if start_ms <= 0 else _nearest_zero_crossing(arr, raw_start, radius)
+    e_idx = arr.size if end_ms is None else _nearest_zero_crossing(arr, raw_end, radius)
+    if e_idx <= s_idx:
+        return np.zeros(0, dtype=np.float32)
+    sliced = arr[s_idx:e_idx].copy()
+    fade = min(int(sample_rate * max(0, fade_ms) / 1000), sliced.size // 4)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        if s_idx > 0:
+            sliced[:fade] *= ramp
+        if e_idx < arr.size:
+            sliced[-fade:] *= ramp[::-1]
+    return sliced
 
 
 def pcm_to_int16_bytes(audio: np.ndarray) -> bytes:
