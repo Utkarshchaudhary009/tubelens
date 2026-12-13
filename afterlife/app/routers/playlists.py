@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
@@ -52,7 +53,8 @@ async def export(body: PlaylistExportRequest):
             raise Forbidden(
                 "write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable")
         path = library_root(body.save_path)
-        summary = export_playlist(
+        summary = await run_in_threadpool(
+            export_playlist,
             body.tracks,
             body.format,
             str(path),
@@ -64,7 +66,8 @@ async def export(body: PlaylistExportRequest):
 
     out_dir = tempfile.mkdtemp(prefix="antra-playlist-")
     out_path = os.path.join(out_dir, f"playlist.{body.format}")
-    export_playlist(
+    await run_in_threadpool(
+        export_playlist,
         body.tracks,
         body.format,
         out_path,
@@ -86,10 +89,11 @@ async def import_upload(file: UploadFile = File(...)) -> PlaylistImportResponse:
     suffix = Path(file.filename or "").suffix
     fd, temp_path = tempfile.mkstemp(prefix="antra-import-", suffix=suffix)
     try:
+        content = await file.read()
         with os.fdopen(fd, "wb") as handle:
-            handle.write(await file.read())
+            handle.write(content)
         # The temp path is server-created, so it may live outside the library root.
-        result = import_playlist(temp_path, confine=False)
+        result = await run_in_threadpool(import_playlist, temp_path, confine=False)
     finally:
         try:
             os.unlink(temp_path)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from ..deps import rate_limit
@@ -33,12 +34,13 @@ class TagRequest(BaseModel):
 
 @router.post("/files/inspect")
 async def inspect(body: InspectRequest) -> dict:
-    return inspect_file(body.path)
+    return await run_in_threadpool(inspect_file, body.path)
 
 
 @router.post("/files/analyze")
 async def analyze(body: AnalyzeRequest) -> dict:
-    return analyze_file(
+    return await run_in_threadpool(
+        analyze_file,
         body.path,
         spectrogram=body.spectrogram,
         spectrogram_size=body.spectrogram_size,
@@ -47,10 +49,12 @@ async def analyze(body: AnalyzeRequest) -> dict:
 
 @router.post("/files/lyrics", response_model=LyricsResponse)
 async def lyrics(body: LyricsRequest) -> LyricsResponse:
-    return LyricsResponse(**get_lyrics(body.track))
+    return LyricsResponse(**(await run_in_threadpool(get_lyrics, body.track)))
 
 
 @router.post("/files/tag", response_model=TagResponse)
 async def tag(body: TagRequest) -> TagResponse:
-    return TagResponse(**tag_file(
-        body.path, body.track, provenance=body.provenance))
+    result = await run_in_threadpool(
+        tag_file, body.path, body.track, provenance=body.provenance
+    )
+    return TagResponse(**result)

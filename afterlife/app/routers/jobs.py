@@ -39,6 +39,7 @@ async def job_events(job_id: str, request: Request):
         while True:
             if await request.is_disconnected():
                 return
+            job = manager.get(job_id)
             events = list(job.events)
             while sent < len(events):
                 payload = {"job_id": job.id, **events[sent]}

@@ -133,18 +133,22 @@ jobs:
       - name: Start Antra API (127.0.0.1:${{ env.LOCAL_PORT }})
         env:
           ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
+          ANTRA_JOBS_DIR: ${{ runner.temp }}/afterlife-jobs
+          ANTRA_LOAD_DIR: ${{ runner.temp }}/afterlife-load
           OPENCODE_BASE_URL: http://127.0.0.1:4096
           OLLAMA_BASE_URL: ${{ secrets.OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1' }}
           OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
           OLLAMA_MODEL: qwen3.5:0.8b-mlx
           OLLAMA_TIMEOUT: "120"
         run: |
-          mkdir -p "$ANTRA_LIBRARY_ROOT"
-          nohup python3 -m uvicorn app.main:app \
-            --app-dir afterlife \
+          mkdir -p "$ANTRA_LIBRARY_ROOT" "$ANTRA_JOBS_DIR" "$ANTRA_LOAD_DIR"
+          PYTHONPATH=afterlife nohup python3 -m app.scaler \
             --host 127.0.0.1 \
             --port "$LOCAL_PORT" \
-            --workers 1 \
+            --min-workers "${AFTERLIFE_MIN_WORKERS:-1}" \
+            --max-workers "${AFTERLIFE_MAX_WORKERS:-6}" \
+            --scale-up-in-flight "${AFTERLIFE_SCALE_UP_IN_FLIGHT:-2}" \
+            --scale-down-idle "${AFTERLIFE_SCALE_DOWN_IDLE:-60}" \
             --timeout-keep-alive 30 \
             > /tmp/afterlife.log 2>&1 &
           for i in $(seq 1 60); do

@@ -74,3 +74,24 @@ def test_job_lifecycle(client):
     assert r.status_code == 200
     assert r.json()["result"] == 5
     assert client.get("/api/v1/jobs/nope").status_code == 404
+
+
+def test_job_manager_shares_snapshots_across_workers(tmp_path):
+    from app.errors import NotFound
+    from app.jobs import JobManager
+
+    worker_a = JobManager(store_dir=tmp_path)
+    worker_b = JobManager(store_dir=tmp_path)
+
+    job = worker_a.submit("add", lambda a, b: a + b, 4, 5)
+    deadline = time.time() + 5
+    while not job.terminal and time.time() < deadline:
+        time.sleep(0.05)
+
+    loaded = worker_b.get(job.id)
+    assert loaded.status == "succeeded"
+    assert loaded.result == 9
+    assert [j.id for j in worker_b.list()] == [job.id]
+
+    with pytest.raises(NotFound):
+        worker_b.get("../escape")

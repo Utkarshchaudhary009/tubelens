@@ -301,11 +301,16 @@ def response_headers(response: requests.Response, target: StreamTarget) -> dict[
 
 def iter_stream(response: requests.Response):
     """Yield upstream chunks and always release the connection."""
+    from .scaler import get_load_tracker
+
+    tracker = get_load_tracker()
+    tracker.enter()
     try:
         for chunk in response.iter_content(131072):
             if chunk:
                 yield chunk
     finally:
+        tracker.exit()
         try:
             response.close()
         except Exception:  # noqa: BLE001 - closing must never mask the stream

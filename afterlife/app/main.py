@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -12,6 +14,7 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .config import get_settings
 from .errors import AppError
+from .scaler import get_load_tracker
 from .routers import (
     catalog,
     files,
@@ -42,6 +45,13 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):  # noqa: ARG001
+        try:
+            max_threads = int(os.environ.get("ANTRA_API_MAX_THREADS", "64"))
+        except ValueError:
+            max_threads = 64
+        if max_threads > 0:
+            limiter = anyio.to_thread.current_default_thread_limiter()
+            limiter.total_tokens = max(limiter.total_tokens, max_threads)
         logger.info("Antra API starting (engine=%s)", settings.engine_path)
         yield
         logger.info("Antra API stopping")
@@ -70,8 +80,22 @@ def create_app() -> FastAPI:
     async def request_context(request: Request, call_next):
         request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
         request.state.request_id = request_id
-        response = await call_next(request)
+        track = request.url.path not in {"/health", "/api/v1/system/health"}
+        tracker = get_load_tracker() if track else None
+        active = tracker.enter() if tracker is not None else 0
+        try:
+            response = await call_next(request)
+        finally:
+            if tracker is not None:
+                tracker.exit()
         response.headers["X-Request-ID"] = request_id
+        if tracker is not None and os.environ.get("ANTRA_LOAD_DIR"):
+            try:
+                threshold = max(1, int(os.environ.get("AFTERLIFE_SCALE_UP_IN_FLIGHT", "2")))
+            except ValueError:
+                threshold = 2
+            if active >= threshold:
+                response.headers.setdefault("Connection", "close")
         return response
 
     @app.exception_handler(AppError)

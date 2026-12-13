@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.concurrency import run_in_threadpool
 
 from ..deps import rate_limit
 from ..engine import (
@@ -25,7 +26,9 @@ async def search(
     source: Literal["apple", "spotify"] = "apple",
     limit: int = Query(25, ge=1, le=100),
 ) -> SearchResponse:
-    results = search_catalog(q, kind=kind, source=source, limit=limit)
+    results = await run_in_threadpool(
+        search_catalog, q, kind=kind, source=source, limit=limit
+    )
     actual_source = source
     if results:
         actual_source = results[0].get("source") or source
@@ -40,7 +43,7 @@ async def artists_search(
     q: str = Query(..., min_length=1),
     source: Literal["apple", "spotify"] = "spotify",
 ) -> ArtistSearchResponse:
-    results = search_artists(q, source=source)
+    results = await run_in_threadpool(search_artists, q, source=source)
     actual_source = source
     if results:
         actual_source = results[0].get("source") or source
@@ -52,7 +55,7 @@ async def artists_search(
 async def discography(
     artist_url: str = Query(..., description="Spotify/Apple/Amazon artist URL"),
 ) -> dict:
-    return get_discography(artist_url)
+    return await run_in_threadpool(get_discography, artist_url)
 
 
 @router.get("/discovery")
@@ -62,8 +65,13 @@ async def discovery(
     genre_id: Optional[str] = None,
     genre_name: Optional[str] = None,
 ) -> dict:
-    return get_discovery(source=source, storefront=storefront,
-                         genre_id=genre_id, genre_name=genre_name)
+    return await run_in_threadpool(
+        get_discovery,
+        source=source,
+        storefront=storefront,
+        genre_id=genre_id,
+        genre_name=genre_name,
+    )
 
 
 @router.get("/discovery/genres")
@@ -71,5 +79,7 @@ async def discovery_genres(
     source: Literal["apple", "spotify"] = "apple",
     storefront: str = Query("us", min_length=2, max_length=2),
 ) -> dict:
-    genres = get_discovery_genres(source=source, storefront=storefront)
+    genres = await run_in_threadpool(
+        get_discovery_genres, source=source, storefront=storefront
+    )
     return {"source": source, "count": len(genres), "genres": genres}

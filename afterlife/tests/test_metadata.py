@@ -158,3 +158,40 @@ def test_missing_url_is_422(client):
     assert client.get("/api/v1/track/metadata").status_code == 422
     assert client.get("/api/v1/artwork").status_code == 422
     assert client.get("/api/v1/availability").status_code == 422
+
+
+def test_sync_handlers_do_not_block_event_loop(monkeypatch, tmp_path):
+    import asyncio
+    import threading
+    import httpx
+    from app.main import create_app
+
+    output = tmp_path / "song.m4a"
+    output.write_bytes(b"audio")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_download(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=3.0), "download was not released"
+        return [{"file_path": str(output)}]
+
+    monkeypatch.setattr(metadata, "download_by_url", slow_download)
+
+    async def exercise():
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            dl_task = asyncio.create_task(
+                ac.get("/api/v1/track/download", params={"url": "https://example.com/t"})
+            )
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            health = await asyncio.wait_for(ac.get("/health"), timeout=1.0)
+            assert health.status_code == 200
+            release.set()
+            dl_resp = await dl_task
+            assert dl_resp.status_code == 200
+            assert dl_resp.content == b"audio"
+
+    asyncio.run(exercise())

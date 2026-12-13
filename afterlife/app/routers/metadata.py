@@ -30,8 +30,13 @@ async def track_metadata(
     fetch_lyrics: Optional[bool] = None,
     enrich_album_data: Optional[bool] = None,
 ) -> MetadataResponse:
-    return MetadataResponse(**resolve_metadata(
-        url, fetch_lyrics=fetch_lyrics, enrich_album_data=enrich_album_data))
+    data = await run_in_threadpool(
+        resolve_metadata,
+        url,
+        fetch_lyrics=fetch_lyrics,
+        enrich_album_data=enrich_album_data,
+    )
+    return MetadataResponse(**data)
 
 
 @router.get("/artwork")
@@ -39,7 +44,7 @@ async def artwork(
     url: str = Query(..., min_length=1, description="Artwork URL"),
     size: Optional[int] = Query(None, ge=16, le=3000),
 ) -> Response:
-    data, content_type = fetch_artwork(url, size)
+    data, content_type = await run_in_threadpool(fetch_artwork, url, size)
     return Response(
         content=data,
         media_type=content_type,
@@ -170,7 +175,8 @@ async def track_download(
         if streamed is not None:
             return streamed
 
-    results = download_by_url(
+    results = await run_in_threadpool(
+        download_by_url,
         url,
         fetch_lyrics=fetch_lyrics,
         enrich_album_data=enrich_album_data,
@@ -193,4 +199,4 @@ async def track_download(
 async def availability(
     url: str = Query(..., min_length=1, description="Album URL"),
 ) -> dict:
-    return lookup_availability(url)
+    return await run_in_threadpool(lookup_availability, url)
