@@ -94,7 +94,8 @@ All routes are under `/api/v1` unless noted. Every response carries an
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/v1/track/metadata?url=&fetch_lyrics=&enrich_album_data=` | Resolve a track/album/playlist link to tracks |
-| GET | `/api/v1/track/download?url=&format=m4a` | Download the first resolved track; defaults to M4A/AAC |
+| GET | `/api/v1/track/download?url=&format=m4a&stream=false` | Download the first resolved track; defaults to M4A/AAC |
+| GET | `/api/v1/track/download?url=&format=m4a&stream=true` | Opt-in: relay the source's native stream (no local download/transcode/tag); much lower TTFB, tags limited to what the source provides |
 | GET | `/api/v1/artwork?url=&size=` | Proxied, size-selectable cover art |
 | GET | `/api/v1/availability?url=` | Album region/label availability |
 
@@ -102,6 +103,15 @@ The download route accepts these Antra output formats: source, flac, alac,
 m4a, aac, mp3, lossless-16, lossless-24, alac-16, and alac-24. Antra may
 preserve an already-lossy source rather than re-encode it, so requesting m4a
 does not guarantee that every input is re-encoded to 256 kbps.
+
+With `stream=true` the route resolves the first track, then relays the mirror's
+native `/api/stream/{id}` body straight to the caller instead of downloading,
+transcoding and tagging it first. This only applies when the resolved source can
+serve the requested format without a local transcode (Apple ALAC/AAC, Qobuz
+FLAC, Tidal FLAC/AAC). Encrypted sources (Deezer), unsupported formats and any
+upstream error fall back to the normal download path. Raw relays keep only the
+tags the source already contains, so cover art/lyrics that Antra would embed are
+not added.
 
 ### Files (confined to `ANTRA_LIBRARY_ROOT`)
 | Method | Path | Description |
