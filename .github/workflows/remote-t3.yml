@@ -60,6 +60,16 @@
 # antigravity-auth-enc artifact (1d) AND t3-antigravity-<run_number>-<attempt>
 # cache (restore-key prefix t3-antigravity-).
 #
+# EXTRA PROJECT WORKSPACES: statev2.sqlite also lists projects whose roots are
+# NOT the tubelens checkout or a worktree (user repos cloned under
+# /home/runner/work/<repo>, plus local ~/.t3/scratch|projects roots). A fresh
+# runner has none of them, so T3 showed "Workspace folder missing" and
+# uncommitted work there was lost. scripts/t3-project-workspaces.sh closes the
+# gap: the save step records each extra repo's origin + a secret-excluded diff
+# in $GITHUB_WORKSPACE/.t3-projects (t3-work cache + t3-state artifact), and
+# the restore step (before `t3 serve`) re-clones from origin, re-applies the
+# diff, and `mkdir -p`s any remaining local-only root. Fail-open.
+#
 # ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
 # doubles as the openssl passphrase for both *.sqlite.enc and
 # antigravity-auth.tar.enc (no second secret to manage). Rotating
@@ -159,6 +169,7 @@ jobs:
             server-runtime.json
             settings.json
             caches/opencode.json
+            .t3-projects
           key: t3-work-${{ github.run_number }}
           restore-keys: |
             t3-work-
@@ -527,6 +538,17 @@ jobs:
             fi
           done
           exit 0
+
+      # Recreate every T3 project root that statev2.sqlite still references but
+      # this fresh runner never received: clone extra repos back from origin,
+      # re-apply their saved diffs, and `mkdir -p` local-only roots. Runs after
+      # the sqlite restore and before `t3 serve`, so T3 never starts with a
+      # "Workspace folder missing" project.
+      - name: Restore extra project workspaces (recreate missing roots)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" restore
 
       - name: Duplicate guard (yield when another remote-t3 run is live/queued)
         id: duplicate_guard
@@ -995,7 +1017,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!.t3-projects' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1099,6 +1121,16 @@ jobs:
           print(open("t3-runtime.json").read())
           EOF
 
+      # Snapshot the diffs of T3 projects that live outside the main checkout
+      # (user repos under /home/runner/work/<repo>) so the restore step can
+      # recreate them instead of losing uncommitted work. Writes a manifest
+      # (name, origin URL, branch) plus one secret-excluded patch per repo into
+      # $GITHUB_WORKSPACE/.t3-projects, carried by the cache/artifact below.
+      # Fail-open: never fails the job.
+      - name: Save extra project workspaces
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" backup
+
       # Best-effort backup of t3 worktrees so the next chained run can
       # recreate the exact ~/.t3/worktrees/tubelens/t3code-* paths that
       # statev2.sqlite references in `worktree_path`. Uncommitted
@@ -1161,6 +1193,7 @@ jobs:
             server-runtime.json
             settings.json
             caches/opencode.json
+            .t3-projects
           key: t3-work-${{ github.run_number }}
 
       - name: Upload t3-state
@@ -1175,6 +1208,7 @@ jobs:
             server-runtime.json
             settings.json
             caches/opencode.json
+            .t3-projects
           if-no-files-found: error
           retention-days: 7
 
