@@ -60,6 +60,18 @@
 # antigravity-auth-enc artifact (1d) AND t3-antigravity-<run_number>-<attempt>
 # cache (restore-key prefix t3-antigravity-).
 #
+# GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
+# AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
+# outside the checkout, so scripts/t3-global-opencode.sh archives the
+# allowlist, encrypts it with TUNNEL_UPDATE_TOKEN -> global-opencode.tar.enc
+# in the private global-opencode-enc artifact (1d) AND the t3-global-
+# <run_number> cache (restore-key prefix t3-global-), and the next run
+# decrypts + allowlist-validates it back to ~/.config/opencode before
+# `t3 serve`. auth.json / node_modules / package*.json are never carried
+# (credentials stay in the sqlite/opencode caches; deps regenerate via the
+# opencode-ai install). Repo AGENTS.md + .opencode/skills/ need no help —
+# they are versioned and always restored by checkout/work.patch.
+#
 # EXTRA PROJECT WORKSPACES: statev2.sqlite also lists projects whose roots are
 # NOT the tubelens checkout or a worktree (user repos cloned under
 # /home/runner/work/<repo>, plus local ~/.t3/scratch|projects roots). A fresh
@@ -71,8 +83,8 @@
 # diff, and `mkdir -p`s any remaining local-only root. Fail-open.
 #
 # ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
-# doubles as the openssl passphrase for both *.sqlite.enc and
-# antigravity-auth.tar.enc (no second secret to manage). Rotating
+# doubles as the openssl passphrase for *.sqlite.enc, antigravity-auth.tar.enc,
+# and global-opencode.tar.enc (no second secret to manage). Rotating
 # TUNNEL_UPDATE_TOKEN invalidates older *.enc backups (decrypt just
 # fails fail-open -> fresh identity / re-login), which is safe. Short-lived
 # pairing tokens (~5min) are still re-minted fresh every run and are never
@@ -493,6 +505,36 @@ jobs:
           done
           echo "No usable antigravity-auth-enc backup found; fresh Antigravity login will be needed (fail-open)."
           exit 0
+
+      # Best-effort restore of the previous run's encrypted global OpenCode
+      # config (AGENTS.md / CLAUDE.md / skills / agents / commands) via cache
+      # (exact key t3-global-<this run> misses; the t3-global- prefix matches
+      # the newest prior run). Fail-open: a miss or corrupt entry falls through
+      # to the prior-run artifact download in the decrypt step below. Only
+      # global-opencode.tar.enc ever enters cache — never plaintext, and never
+      # auth.json/node_modules/package*.json.
+      - name: Restore encrypted global opencode config (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.global-opencode-restore/global-opencode.tar.enc
+          key: t3-global-${{ github.run_number }}
+          restore-keys: |
+            t3-global-
+
+      # Decrypt + allowlist-validate global-opencode.tar.enc (passphrase =
+      # TUNNEL_UPDATE_TOKEN) back to ~/.config/opencode BEFORE `t3 serve`.
+      # Path traversal, absolute paths, symlinks, non-files, oversized members,
+      # and any path outside the allowlist (AGENTS.md, CLAUDE.md,
+      # opencode.json(c), skills/, agents/, commands/) abort the whole
+      # candidate with nothing installed. Fail-open throughout.
+      - name: Restore encrypted global opencode config
+        if: always()
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-global-opencode.sh" restore
 
       # Best-effort recreate of t3 worktrees from the origin
       # backup/t3code/* branches saved by prior runs. Fail-open: missing
@@ -1017,7 +1059,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!.t3-projects' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1509,6 +1551,39 @@ jobs:
         with:
           path: ${{ github.workspace }}/.antigravity-restore/antigravity-auth.tar.enc
           key: t3-antigravity-${{ github.run_number }}-${{ github.run_attempt }}
+
+      # Snapshot the GLOBAL OpenCode config (~/.config/opencode AGENTS.md,
+      # CLAUDE.md, skills/, agents/, commands/, opencode.json(c)) so user edits
+      # made through T3 survive the self-chain. Only encrypted
+      # global-opencode.tar.enc leaves the runner — never plaintext, and never
+      # auth.json / node_modules / package*.json (see the script header).
+      # Fail-open: missing token/files just skips the backup.
+      - name: Save encrypted global opencode config
+        id: global_opencode_enc
+        if: always()
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-global-opencode.sh" backup
+
+      - name: Upload encrypted global opencode config (private)
+        if: always() && steps.global_opencode_enc.outputs.artifact_have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: global-opencode-enc
+          path: global-opencode.tar.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+      # Cache copy so a >1d chain gap still finds a backup via the t3-global-
+      # restore-key prefix (the artifact above is only 1d). Same path the
+      # restore step reads (.global-opencode-restore/global-opencode.tar.enc).
+      - name: Save encrypted global opencode config to cache
+        if: always() && steps.global_opencode_enc.outputs.cache_have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.global-opencode-restore/global-opencode.tar.enc
+          key: t3-global-${{ github.run_number }}
 
       # Start the next session only when this run passed the duplicate guard.
       # This keeps a yielding duplicate from spawning another duplicate.
