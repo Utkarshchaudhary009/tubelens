@@ -1,0 +1,10 @@
+# PyTorch CPU port of Caramel-2: https://huggingface.co/naklecha/caramel-2
+# Installed only when the expressive caramel_* voices are enabled.
+#   pip install -r requirements-caramel.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+tokenizers==0.22.2
+safetensors>=0.5,<1
+soundfile>=0.13,<1
+scipy>=1.15,<2
+pyloudnorm>=0.2,<1

@@ -193,6 +193,36 @@ CANONICAL_VOICE_IDS: tuple[str, ...] = (
 )
 
 
+# Caramel-2 expressive voices: two base voices x selectable delivery tones.
+# ``caramel_female`` / ``caramel_male`` use the neutral "normal" tone; the other
+# tones are exposed as suffixed voice ids (e.g. ``caramel_female_happy``) so the
+# whole catalog works through the existing voice-selection API.
+CARAMEL_ENGINE = "caramel-2"
+CARAMEL_TONES: tuple[str, ...] = ("normal", "happy", "excited", "thinking", "serious", "shout")
+_CARAMEL_GENDERS: tuple[str, ...] = ("female", "male")
+_CARAMEL_SAMPLE_TEXT = (
+    "Hello there. I am Caramel, and I can act out every line of a story."
+)
+
+
+def _caramel_voice_id(gender: str, tone: str) -> str:
+    return f"caramel_{gender}" if tone == "normal" else f"caramel_{gender}_{tone}"
+
+
+CARAMEL_VOICE_IDS: tuple[str, ...] = tuple(
+    _caramel_voice_id(gender, tone) for gender in _CARAMEL_GENDERS for tone in CARAMEL_TONES
+)
+
+
+def parse_caramel_voice(voice_id: str) -> tuple[str, str] | None:
+    """Map a Caramel voice id to ``(base_voice, tone)`` or ``None`` if not Caramel."""
+    if voice_id not in CARAMEL_VOICE_IDS:
+        return None
+    rest = voice_id[len("caramel_") :]
+    gender, _, tone = rest.partition("_")
+    return f"caramel_{gender}", tone or "normal"
+
+
 class VoiceInfo(BaseModel):
     id: str
     name: str
@@ -206,8 +236,32 @@ class VoiceInfo(BaseModel):
     preview_url: str = Field(description="Relative URL to audition this voice")
 
 
+def _caramel_voice_info(voice_id: str, *, available: bool) -> VoiceInfo:
+    parsed = parse_caramel_voice(voice_id)
+    assert parsed is not None  # caller checked membership in CARAMEL_VOICE_IDS
+    base_voice, tone = parsed
+    gender = base_voice.split("_", 1)[1]
+    name = f"Caramel {gender.title()}"
+    if tone != "normal":
+        name = f"{name} ({tone.title()})"
+    return VoiceInfo(
+        id=voice_id,
+        name=name,
+        engine=CARAMEL_ENGINE,
+        language="en-us",
+        language_name="English (US)",
+        accent="Expressive",
+        gender=gender,
+        sample_text=_CARAMEL_SAMPLE_TEXT,
+        available=available,
+        preview_url=f"/api/v1/tts/voices/{voice_id}/preview",
+    )
+
+
 def voice_info_from_id(voice_id: str, *, available: bool = True) -> VoiceInfo:
-    """Build structured VoiceInfo metadata from a Kokoro voice identifier."""
+    """Build structured VoiceInfo metadata from a Kokoro or Caramel voice identifier."""
+    if voice_id in CARAMEL_VOICE_IDS:
+        return _caramel_voice_info(voice_id, available=available)
     prefix = voice_id[:2].lower()
     raw_name = voice_id.split("_", 1)[1] if "_" in voice_id else voice_id
     name = raw_name.replace("-", " ").title()
@@ -235,7 +289,7 @@ def voice_info_from_id(voice_id: str, *, available: bool = True) -> VoiceInfo:
 
 
 def build_voice_catalog(loaded_ids: Sequence[str] | None = None) -> list[VoiceInfo]:
-    """Return sorted VoiceInfo entries for loaded voices (or the 54 canonical voices)."""
+    """Return sorted VoiceInfo entries for loaded voices (or the 54 canonical Kokoro voices)."""
     ids = sorted(loaded_ids) if loaded_ids else list(CANONICAL_VOICE_IDS)
     loaded_set = set(loaded_ids) if loaded_ids is not None else None
     return [

@@ -90,6 +90,55 @@ Responses carry `X-Request-Id` and `X-Response-Time-ms`. Errors use:
 Enable LibGen with `BOOKAPI_ENABLE_LIBGEN=1`. Disable any source with
 `BOOKAPI_DISABLE_SOURCES=gutendex,mangadex`.
 
+## TTS voices (Kokoro ONNX + Caramel-2)
+
+Text-to-speech lives under `/api/v1/tts` (`/speak`, `/voices`,
+`/voices/{voice_id}`, `/voices/{voice_id}/preview`, `/health`, `/scripts/...`,
+`/stream`, `/switch`, and the live WebSocket `/live`). Both engines share the
+same `voice` field, so switching between them needs no client changes;
+`/api/v1/tts/health` reports each one under `engines` and keeps `"engine":
+"kokoro-onnx"` as the primary engine.
+
+| Engine | Voice ids | Notes |
+|---|---|---|
+| `kokoro-onnx` | 54 Kokoro v1.0 voices (`af_heart`, `bm_george`, ...) | Default; fast on CPU, 9 languages, word timings |
+| `caramel-2` | 12 expressive voices: `caramel_female`, `caramel_male`, plus `_happy`, `_excited`, `_thinking`, `_serious`, `_shout` (e.g. `caramel_female_excited`) | 1.1B model, English only, rendered at 48 kHz → resampled to 24 kHz, slower than Kokoro, loaded lazily on first `caramel_*` request |
+
+Caramel-2 is a PyTorch CPU port vendored in `app/tts/caramel/` (Apache-2.0;
+see `LICENSE` / `NOTICE`, weights at
+`https://huggingface.co/naklecha/caramel-2`). Enable it with:
+
+```bash
+pip install -r requirements-caramel.txt
+mkdir -p /tmp/pybookapi-tts/models/caramel
+for f in config.json tokenizer.json model.safetensors vocoder.safetensors voices.safetensors; do
+  curl -fsSL -L -o "/tmp/pybookapi-tts/models/caramel/$f" \
+    "https://huggingface.co/naklecha/caramel-2/resolve/main/$f"
+done
+```
+
+Without the dependencies or weights the service still starts and the Caramel
+voices stay listed; the first request for one returns `503
+tts_model_missing` while `/health` stays `ready: true` for Kokoro. Caramel
+takes are cached under their own engine tag (they never collide with Kokoro
+entries), a take longer than `6 s + 0.6 s per word` is treated as a runaway and
+retried once with `seed + 1` at ≥10 steps, `speed != 1` uses ffmpeg `atempo`,
+and a non-English `lang` for a `caramel_*` voice returns `400
+invalid_tts_request`. The scheduled `pybook-tunnel` workflow caches the
+Caramel weights and runs a cold preview as a smoke test.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `BOOKAPI_TTS_ENABLED` | `1` | Mount the TTS service |
+| `BOOKAPI_TTS_PRELOAD` | `0` | Load Kokoro at startup |
+| `BOOKAPI_TTS_CARAMEL_ENABLED` | `1` | Include the Caramel-2 engine and its 12 voices |
+| `BOOKAPI_TTS_CARAMEL_DIR` | `/tmp/pybookapi-tts/models/caramel` | Caramel-2 weights directory |
+| `BOOKAPI_TTS_CARAMEL_THREADS` | `2` | torch threads for Caramel (2 benchmarked fastest on 4 vCPUs) |
+| `BOOKAPI_TTS_CARAMEL_MAX_CONCURRENCY` | `1` | Parallel Caramel generations |
+| `BOOKAPI_TTS_CARAMEL_STEPS` | `10` | Flow-matching steps (lower is faster but can hallucinate) |
+| `BOOKAPI_TTS_CARAMEL_BEST_OF` | `1` | Candidates per line (4 = upstream default, ~4x slower) |
+| `BOOKAPI_TTS_CARAMEL_SEED` | `697` | Base seed (runaway retries use `seed + 1`) |
+
 ## Performance
 
 - Single shared `httpx.AsyncClient` with HTTP/2, connection pooling and
@@ -165,6 +214,7 @@ app/
   http.py          shared httpx client
   models.py        Work / Asset / SearchResponse
   connectors/      one adapter per source
+  tts/             TTS service (Kokoro ONNX + Caramel-2 in tts/caramel/), router, cache
 ```
 
 Add a source by subclassing `Connector` (`search`, optional `detail`) and

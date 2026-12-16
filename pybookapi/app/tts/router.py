@@ -197,7 +197,8 @@ async def _synthesize_catch(coro: Any) -> SynthesizedAudio:
             503,
             "tts_model_missing",
             str(exc),
-            "configure BOOKAPI_TTS_MODEL_PATH or enable BOOKAPI_TTS_AUTO_DOWNLOAD=1",
+            "Kokoro: set BOOKAPI_TTS_MODEL_PATH or BOOKAPI_TTS_AUTO_DOWNLOAD=1; "
+            "Caramel-2: install pybookapi/requirements-caramel.txt and set BOOKAPI_TTS_CARAMEL_DIR",
         ) from exc
     except RuntimeError as exc:
         raise APIError(500, "tts_encoding_error", str(exc)) from exc
@@ -327,9 +328,11 @@ def create_tts_router() -> APIRouter:
     @router.get("/health")
     async def tts_health(request: Request) -> dict[str, Any]:
         tts = _get_tts(request)
+        engines = tts.engines()
         return {
             "status": "ok",
             "engine": "kokoro-onnx",
+            "engines": engines,
             "ready": tts.ready,
             "voices": len(tts.voices()),
             "cache_entries": len(tts.cache),

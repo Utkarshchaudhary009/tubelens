@@ -43,6 +43,7 @@ yarn-error.log*
 # pybookapi dependency manifests are required by the CI workflows
 !pybookapi/requirements.txt
 !pybookapi/requirements-dev.txt
+!pybookapi/requirements-caramel.txt
 
 # typescript
 *.tsbuildinfo

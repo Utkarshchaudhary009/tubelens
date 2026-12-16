@@ -75,6 +75,16 @@ class Settings:
         "BOOKAPI_TTS_VOICES_URL",
         "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
     )
+    # Caramel-2 expressive voices (PyTorch CPU port, ~2.4 GB weights, slow on CPU).
+    tts_caramel_enabled: bool = os.environ.get("BOOKAPI_TTS_CARAMEL_ENABLED", "1") == "1"
+    tts_caramel_dir: str = os.environ.get(
+        "BOOKAPI_TTS_CARAMEL_DIR", "/tmp/pybookapi-tts/models/caramel"
+    )
+    tts_caramel_threads: int = _env_int("BOOKAPI_TTS_CARAMEL_THREADS", 2)
+    tts_caramel_max_concurrency: int = _env_int("BOOKAPI_TTS_CARAMEL_MAX_CONCURRENCY", 1)
+    tts_caramel_steps: int = _env_int("BOOKAPI_TTS_CARAMEL_STEPS", 10)
+    tts_caramel_best_of: int = _env_int("BOOKAPI_TTS_CARAMEL_BEST_OF", 1)
+    tts_caramel_seed: int = _env_int("BOOKAPI_TTS_CARAMEL_SEED", 697)
     extra: dict[str, str] = field(default_factory=dict)
 
 

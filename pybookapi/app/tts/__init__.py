@@ -1,10 +1,13 @@
 from .audio import AUDIO_CONTENT_TYPES, SAMPLE_RATE, WordTiming
 from .cache import SegmentCache
+from .caramel.backend import CaramelBackend
 from .engine import (
     KokoroOnnxBackend,
+    RoutedBackend,
     SynthesizedAudio,
     TTSBackend,
     TTSService,
+    build_default_backend,
     resolve_lang,
 )
 from .text_pipeline import (
@@ -20,18 +23,27 @@ from .text_pipeline import (
 )
 from .voices import (
     CANONICAL_VOICE_IDS,
+    CARAMEL_ENGINE,
+    CARAMEL_TONES,
+    CARAMEL_VOICE_IDS,
     VoiceInfo,
     build_voice_catalog,
+    parse_caramel_voice,
     voice_info_from_id,
 )
 
 __all__ = [
     "AUDIO_CONTENT_TYPES",
     "CANONICAL_VOICE_IDS",
+    "CARAMEL_ENGINE",
+    "CARAMEL_TONES",
+    "CARAMEL_VOICE_IDS",
     "SAMPLE_RATE",
+    "CaramelBackend",
     "ChapterSegment",
     "ExtractedPdf",
     "KokoroOnnxBackend",
+    "RoutedBackend",
     "ScriptDocument",
     "ScriptStore",
     "SegmentCache",
@@ -42,10 +54,12 @@ __all__ = [
     "VoiceInfo",
     "WordSpan",
     "WordTiming",
+    "build_default_backend",
     "build_script",
     "build_voice_catalog",
     "extract_pdf_details",
     "extract_text_from_bytes",
+    "parse_caramel_voice",
     "resolve_lang",
     "voice_info_from_id",
 ]

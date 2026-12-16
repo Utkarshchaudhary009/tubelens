@@ -88,7 +88,7 @@
       row.innerHTML = `
         <div>
           <strong>${v.name}</strong> <span class="voice-meta">(${v.id})</span>
-          <div class="voice-meta">${v.language_name} · ${v.gender}</div>
+          <div class="voice-meta">${v.language_name} · ${v.gender}${v.engine && v.engine !== "kokoro-onnx" ? ` · ${v.engine}` : ""}</div>
         </div>
         <button class="btn" type="button" style="padding:4px 9px;font-size:12px;">Preview</button>
       `;
@@ -515,6 +515,7 @@
         throw new Error(extractError(data, r.status));
       }
       allVoices = data;
+      voiceCountEl.textContent = String(allVoices.length);
       populateVoiceDropdown();
       renderVoices();
     })

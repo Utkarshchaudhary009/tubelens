@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -22,6 +24,7 @@ from .audio import (
     slice_pcm_at_ms,
 )
 from .cache import SegmentCache
+from .caramel.backend import CaramelBackend
 from .text_pipeline import ScriptStore, WordSpan, normalize_text, tokenize_words
 from .voices import (
     CANONICAL_VOICE_IDS,
@@ -29,6 +32,8 @@ from .voices import (
     build_voice_catalog,
     voice_info_from_id,
 )
+
+logger = logging.getLogger(__name__)
 
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -109,6 +114,8 @@ class TTSBackend(Protocol):
 
 class KokoroOnnxBackend:
     """Thread-safe Kokoro ONNX v1.0 synthesis backend for CPU runners."""
+
+    name = "kokoro-onnx"
 
     def __init__(
         self,
@@ -200,6 +207,84 @@ class KokoroOnnxBackend:
         return normalize_pcm(audio), int(sr)
 
 
+class RoutedBackend:
+    """Expose several TTS backends as one catalog, routing each voice to its owner."""
+
+    def __init__(self, backends: Sequence[TTSBackend]) -> None:
+        if not backends:
+            raise ValueError("at least one TTS backend is required")
+        self.backends: list[TTSBackend] = list(backends)
+
+    @property
+    def ready(self) -> bool:
+        # The primary (CPU-fast Kokoro) engine gates readiness; optional engines
+        # such as Caramel-2 load lazily and must not block /health.
+        return self.backends[0].ready
+
+    def available_voice_ids(self) -> list[str]:
+        ids: list[str] = []
+        for backend in self.backends:
+            for vid in backend.available_voice_ids():
+                if vid not in ids:
+                    ids.append(vid)
+        return ids
+
+    def backend_for(self, voice: str) -> TTSBackend | None:
+        for backend in self.backends:
+            if voice in backend.available_voice_ids():
+                return backend
+        return None
+
+    def engine_status(self) -> dict[str, dict[str, Any]]:
+        status: dict[str, dict[str, Any]] = {}
+        for backend in self.backends:
+            name = str(getattr(backend, "name", type(backend).__name__))
+            status[name] = {
+                "ready": bool(backend.ready),
+                "voices": len(backend.available_voice_ids()),
+            }
+        return status
+
+    def cache_tag(self, voice: str) -> str | None:
+        owner = self.backend_for(voice)
+        tag = getattr(owner, "cache_tag", None)
+        return tag(voice) if callable(tag) else None
+
+    async def ensure_ready(self) -> None:
+        for idx, backend in enumerate(self.backends):
+            try:
+                await backend.ensure_ready()
+            except Exception as exc:  # optional engines degrade gracefully
+                if idx == 0:
+                    raise
+                logger.warning(
+                    "optional TTS backend %s unavailable: %s",
+                    getattr(backend, "name", type(backend).__name__),
+                    exc,
+                )
+
+    async def synthesize_pcm(
+        self,
+        text: str,
+        *,
+        voice: str,
+        speed: float,
+        lang: str,
+    ) -> tuple[np.ndarray, int]:
+        owner = self.backend_for(voice)
+        if owner is None:
+            raise ValueError(f"unknown voice {voice!r}")
+        return await owner.synthesize_pcm(text, voice=voice, speed=speed, lang=lang)
+
+
+def build_default_backend() -> RoutedBackend:
+    """Kokoro ONNX plus (when enabled) the Caramel-2 expressive engine."""
+    backends: list[TTSBackend] = [KokoroOnnxBackend()]
+    if settings.tts_caramel_enabled:
+        backends.append(CaramelBackend())
+    return RoutedBackend(backends)
+
+
 _SUPPORTED_KOKORO_LANGS = frozenset(
     {"en-us", "en-gb", "es", "fr-fr", "hi", "it", "ja", "pt-br", "cmn"}
 )
@@ -242,7 +327,7 @@ def resolve_lang(voice_id: str, text: str, requested_lang: str = "auto") -> str:
 
 
 class TTSService:
-    """High-level Kokoro TTS service with voice catalog, caching, and mid-sentence switching."""
+    """High-level TTS service (Kokoro + Caramel-2) with catalog, cache, and voice switching."""
 
     def __init__(
         self,
@@ -252,7 +337,7 @@ class TTSService:
         scripts: ScriptStore | None = None,
         default_voice: str | None = None,
     ) -> None:
-        self.backend: TTSBackend = backend or KokoroOnnxBackend()
+        self.backend: TTSBackend = backend or build_default_backend()
         self.cache: SegmentCache[SynthesizedAudio] = cache or SegmentCache(
             max_entries=settings.tts_cache_max_entries,
             max_bytes=settings.tts_cache_max_bytes,
@@ -263,6 +348,18 @@ class TTSService:
     @property
     def ready(self) -> bool:
         return self.backend.ready
+
+    def engines(self) -> dict[str, dict[str, Any]]:
+        status_fn = getattr(self.backend, "engine_status", None)
+        if callable(status_fn):
+            return status_fn()
+        name = str(getattr(self.backend, "name", "kokoro-onnx"))
+        return {
+            name: {
+                "ready": bool(self.backend.ready),
+                "voices": len(self.backend.available_voice_ids()),
+            }
+        }
 
     def voices(
         self,
@@ -315,8 +412,9 @@ class TTSService:
         speed: float,
         lang: str,
         fmt: str,
+        engine_tag: str = "kokoro-v1.0",
     ) -> str:
-        payload = f"kokoro-v1.0|{voice}|{speed:.3f}|{lang}|{fmt}|{normalize_text(text)}"
+        payload = f"{engine_tag}|{voice}|{speed:.3f}|{lang}|{fmt}|{normalize_text(text)}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     async def synthesize(
@@ -337,12 +435,17 @@ class TTSService:
         vid = self._validate_voice(voice or self.default_voice)
         eff_lang = resolve_lang(vid, clean, lang)
         fmt_norm = fmt.lower()
+        engine_tag = "kokoro-v1.0"
+        tag_fn = getattr(self.backend, "cache_tag", None)
+        if callable(tag_fn):
+            engine_tag = tag_fn(vid) or engine_tag
         key = self._cache_key(
             text=clean,
             voice=vid,
             speed=speed,
             lang=eff_lang,
             fmt=fmt_norm,
+            engine_tag=engine_tag,
         )
         word_spans = words if words is not None else tokenize_words(clean)
 
