@@ -82,6 +82,23 @@
 # the restore step (before `t3 serve`) re-clones from origin, re-applies the
 # diff, and `mkdir -p`s any remaining local-only root. Fail-open.
 #
+# PYBOOKAPI TTS (KOKORO + CARAMEL-2): the runner also starts pybookapi on
+# 127.0.0.1:8787 and tunnels it. Its .venv lives in the checkout and ALL its
+# dependencies regenerate on every run from requirements.txt AND
+# requirements-caramel.txt (the PyTorch port for the 12 caramel_* voices:
+# torch CPU, tokenizers, soundfile, scipy, pyloudnorm, safetensors). Model
+# weights live in /tmp, so they need caches: /tmp/pybookapi-tts/models is
+# cached under kokoro-onnx-v1.0-models (an OLD key — hits restore Kokoro
+# only), while the 2.4 GB Caramel weights have their own cache
+# caramel-2-pytorch-weights-v1 on /tmp/pybookapi-tts/models/caramel; on a
+# miss they are re-downloaded from huggingface.co/naklecha/caramel-2 into
+# .part files and renamed atomically. Caramel is lazy (loads on the first
+# caramel_* request, ~10-20 s cold), so /health reports caramel-2 ready:false
+# until then — that is expected, not a failure; top-level ready:true still
+# gates the tunnel step. Adding a new engine here means updating BOTH this
+# workflow and pybook-tunnel.yml (and requirements-*.txt) or the runner will
+# silently come back without it after a restart.
+#
 # ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
 # doubles as the openssl passphrase for *.sqlite.enc, antigravity-auth.tar.enc,
 # and global-opencode.tar.enc (no second secret to manage). Rotating
@@ -884,7 +901,17 @@ jobs:
           path: /tmp/pybookapi-tts/models
           key: kokoro-onnx-v1.0-models
 
-      - name: Start pybookapi + Kokoro ONNX (port 8787)
+      # Caramel-2 weights are NOT in the Kokoro cache above: that key already
+      # exists from earlier runs and a hit would restore only Kokoro. Keep a
+      # dedicated cache (same key as pybook-tunnel.yml, so either workflow can
+      # seed it) and re-download only on a miss — /tmp is wiped every runner.
+      - name: Cache Caramel-2 weights (pybookapi expressive voices)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/pybookapi-tts/models/caramel
+          key: caramel-2-pytorch-weights-v1
+
+      - name: Start pybookapi + Kokoro ONNX + Caramel-2 (port 8787)
         id: pybook
         continue-on-error: true
         run: |
@@ -900,7 +927,13 @@ jobs:
           fi
           "$GITHUB_WORKSPACE/pybookapi/.venv/bin/pip" install -q --upgrade pip
           "$GITHUB_WORKSPACE/pybookapi/.venv/bin/pip" install -q -r "$GITHUB_WORKSPACE/pybookapi/requirements.txt"
-          mkdir -p /tmp/pybookapi-tts/models /tmp/pybookapi-tts/cache
+          # Expressive caramel_* voices need the PyTorch port dependencies
+          # (torch CPU, tokenizers, soundfile, scipy, pyloudnorm, safetensors).
+          # Without this the engine reports ready:false / 503 on first use.
+          if [ -f "$GITHUB_WORKSPACE/pybookapi/requirements-caramel.txt" ]; then
+            "$GITHUB_WORKSPACE/pybookapi/.venv/bin/pip" install -q -r "$GITHUB_WORKSPACE/pybookapi/requirements-caramel.txt"
+          fi
+          mkdir -p /tmp/pybookapi-tts/models/caramel /tmp/pybookapi-tts/cache
           if [ ! -s /tmp/pybookapi-tts/models/kokoro-v1.0.onnx ]; then
             curl -fsSL -L --retry 3 -o /tmp/pybookapi-tts/models/kokoro-v1.0.onnx \
               "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
@@ -909,12 +942,32 @@ jobs:
             curl -fsSL -L --retry 3 -o /tmp/pybookapi-tts/models/voices-v1.0.bin \
               "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
           fi
+          # Caramel-2 weights (~2.4 GB, Apache-2.0) — download any file the
+          # cache did not restore. Write to .part + mv so an interrupted
+          # download is never mistaken for a complete weight on the next run.
+          CARAMEL_DIR=/tmp/pybookapi-tts/models/caramel
+          for f in config.json tokenizer.json model.safetensors vocoder.safetensors voices.safetensors; do
+            if [ ! -s "$CARAMEL_DIR/$f" ]; then
+              echo "Downloading Caramel-2 weight $f..."
+              curl -fsSL -L --retry 3 --retry-delay 5 -o "$CARAMEL_DIR/$f.part" \
+                "https://huggingface.co/naklecha/caramel-2/resolve/main/$f" \
+                && mv "$CARAMEL_DIR/$f.part" "$CARAMEL_DIR/$f"
+            fi
+          done
+          ls -lh "$CARAMEL_DIR" || true
           (
             cd "$GITHUB_WORKSPACE/pybookapi"
             BOOKAPI_TTS_ENABLED=1 \
             BOOKAPI_TTS_PRELOAD=1 \
             BOOKAPI_TTS_THREADS=4 \
             BOOKAPI_TTS_MAX_CONCURRENCY=2 \
+            BOOKAPI_TTS_CARAMEL_ENABLED=1 \
+            BOOKAPI_TTS_CARAMEL_DIR="$CARAMEL_DIR" \
+            BOOKAPI_TTS_CARAMEL_THREADS=2 \
+            BOOKAPI_TTS_CARAMEL_MAX_CONCURRENCY=1 \
+            BOOKAPI_TTS_CARAMEL_STEPS=10 \
+            BOOKAPI_TTS_CARAMEL_BEST_OF=1 \
+            BOOKAPI_TTS_CARAMEL_SEED=697 \
             OMP_NUM_THREADS=4 \
             nohup "$GITHUB_WORKSPACE/pybookapi/.venv/bin/granian" \
               --interface asgi app.main:app \
@@ -922,15 +975,16 @@ jobs:
               > /tmp/pybookapi.log 2>&1 &
             echo $! > /tmp/pybookapi.pid
           )
-          for i in $(seq 1 45); do
+          for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:8787/api/v1/tts/health | grep -q '"ready":true'; then
-              echo "pybookapi + Kokoro ONNX is ready on 127.0.0.1:8787"
+              echo "pybookapi + Kokoro ONNX + Caramel-2 voices ready on 127.0.0.1:8787"
+              curl -s http://127.0.0.1:8787/api/v1/tts/health; echo ""
               echo "ready=1" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             sleep 2
           done
-          echo "pybookapi did not become ready in 90s (fail-open); log tail:"
+          echo "pybookapi did not become ready in 120s (fail-open); log tail:"
           tail -n 40 /tmp/pybookapi.log || true
 
       - name: Start pybookapi Cloudflare quick tunnel + publish URL
@@ -973,11 +1027,19 @@ jobs:
             echo "PYBOOK_VOICES=$PYBOOK_HOST/api/v1/tts/voices"
           } > "$GITHUB_WORKSPACE/pybook-url.txt"
           {
-            echo "### Pybookapi + Kokoro ONNX (54 voices)"
+            echo "### Pybookapi TTS: Kokoro ONNX (54 voices) + Caramel-2 (12 voices)"
             echo "- Root: $PYBOOK_HOST"
             echo "- Audio Studio UI: $PYBOOK_HOST/ui/tts.html"
             echo "- Voices API: $PYBOOK_HOST/api/v1/tts/voices"
+            echo "- Caramel-2 voices: caramel_female, caramel_male (+ _happy/_excited/_thinking/_serious/_shout)"
           } >> "$GITHUB_STEP_SUMMARY"
+          # Cheap catalog smoke check: the Caramel voices must be listed even
+          # though the weights load lazily on the first caramel_* request.
+          if curl -sf --max-time 30 "$PYBOOK_HOST/api/v1/tts/voices" | grep -q '"id":"caramel_female_happy"'; then
+            echo "Caramel-2 voices listed through the tunnel"
+          else
+            echo "::warning::caramel voices missing from /api/v1/tts/voices (fail-open)"
+          fi
           if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
             echo "TUNNEL_UPDATE_TOKEN not set; pybook-url.txt artifact remains the pointer."
             exit 0
