@@ -2,7 +2,7 @@
 #
 # Trigger: scheduled every 5 hours (UTC) or manually from Actions. The job runs
 # `t3 serve` (global t3 CLI binary), exposes :3773 via cloudflared, publishes the pairing URL
-# once, then idles ~276 min on a plain sleep keepalive so the tunnel and
+# once, then idles 90 min on a plain sleep keepalive so the tunnel and
 # `t3 serve` stay up for already-paired devices (job budget 300 min).
 #
 # CRITICAL OTP catch (live probe): `t3 serve` prints
@@ -114,7 +114,7 @@
 # the t3 slot a single time. Already-paired devices use the persistent
 # session and are unaffected by token expiry; only late/new pairings need a
 # fresh token, which means re-running the workflow. The keep-alive step is a
-# plain sleep loop — no re-mint, no re-POST (~69 Blob writes saved per run).
+# plain sleep loop — no re-mint, no re-POST (~23 Blob writes saved per run).
 # Any publish failure is fail-open: the tunnel stays up and the t3-url.txt
 # artifact remains the fallback.
 #
@@ -1090,8 +1090,9 @@ jobs:
           # session run publishes. This loop is a plain liveness keepalive.
           echo "T3 session live; keepalive only (no pairing re-mint, no re-publish)."
           DEAD_COUNT=0
-          for i in $(seq 1 69); do
-            sleep 240
+          for i in $(seq 1 23); do
+            # 22 x 4 min + a final 2 min = exactly 90 min.
+            if [ "$i" -eq 23 ]; then sleep 120; else sleep 240; fi
             T3_ALIVE=0
             if curl -s -o /dev/null --max-time 10 http://127.0.0.1:3773/ 2>/dev/null; then T3_ALIVE=1; fi
             TUN_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$TUNNEL_HOST/" 2>/dev/null || true)"
@@ -1099,12 +1100,12 @@ jobs:
             case "$TUN_CODE" in
               2??|3??|4??) TUN_ALIVE=1 ;;
             esac
-            echo "[$i/69] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE"
+            echo "[$i/23] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE"
             if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
               DEAD_COUNT=0
             else
               DEAD_COUNT=$((DEAD_COUNT + 1))
-              echo "[$i/69] keepalive: both endpoints down ($DEAD_COUNT/3)."
+              echo "[$i/23] keepalive: both endpoints down ($DEAD_COUNT/3)."
               if [ "$DEAD_COUNT" -ge 3 ]; then
                 echo "Session looks dead (~12 min with nothing reachable); ending keepalive early (save still runs)."
                 break
