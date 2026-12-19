@@ -676,7 +676,7 @@ principal model.
 
 ## Phase 19 — Structured logs and redaction
 
-**Status:** `[ ]` not started.
+**Status:** `[~]` in progress — `src/lib/logging.ts` bounded/scrubbed request-log record + response inspection wired into the pipeline with Phase 19 tests; awaiting review + merge.
 
 **Build:** Standardize structured logs with request ID, route, status, latency, auth type, endpoint class, rate-limit result, cache result, upstream status, and safe error codes. Centralize redaction and use bounded attributes. Never log authorization headers, session tokens, cookies, or raw secret-bearing payloads.
 

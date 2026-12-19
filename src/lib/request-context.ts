@@ -6,6 +6,7 @@
 import type { NextRequest } from "next/server";
 import type { AuthContext } from "./auth";
 import type { EntitlementSnapshot, Tier } from "./product";
+import { scrubString } from "./redact";
 import { resolveActiveTraceId } from "./tracing";
 
 export interface RequestContext {
@@ -35,6 +36,8 @@ export interface ContextInputs {
   tier: Tier;
   entitlements: EntitlementSnapshot;
   route?: string;
+  /** Pre-resolved request id (pipeline); resolved from the request if absent. */
+  requestId?: string;
 }
 
 /**
@@ -44,15 +47,27 @@ export interface ContextInputs {
  */
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9-_:.]{1,128}$/;
 
+/** JWT-shaped triple (header.payload.signature) — never a safe trace id. */
+const JWT_LIKE_PATTERN =
+  /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+
 /**
  * Resolve the request id: echo a valid caller-supplied X-Request-Id
- * (trimmed first), otherwise mint a UUID. Validation keeps oversized or
- * exotic values from flowing into logs, cache keys, and traces.
+ * (trimmed first), otherwise mint a UUID. Validation keeps oversized,
+ * exotic, or secret-shaped values from flowing into headers, logs, cache
+ * keys, and traces: an id `scrubString` would alter (e.g. `ak_…`,
+ * `sk_test_…`) or a JWT is rejected and replaced with a fresh UUID, so the
+ * response headers/meta and the structured log always carry the same safe
+ * id.
  */
 export function resolveRequestId(req: NextRequest | Request): string {
   const raw = req.headers.get("x-request-id");
   const id = (raw ?? "").trim();
-  return REQUEST_ID_PATTERN.test(id) ? id : crypto.randomUUID();
+  const safe =
+    REQUEST_ID_PATTERN.test(id) &&
+    scrubString(id) === id &&
+    !JWT_LIKE_PATTERN.test(id);
+  return safe ? id : crypto.randomUUID();
 }
 
 /**
@@ -66,7 +81,7 @@ export function buildRequestContext(
   req: NextRequest | Request,
   inputs: ContextInputs,
 ): RequestContext {
-  const requestId = resolveRequestId(req);
+  const requestId = inputs.requestId ?? resolveRequestId(req);
   const rateLimitIdentity = deriveRateLimitIdentity(inputs.auth);
   let traceId = requestId;
   try {
