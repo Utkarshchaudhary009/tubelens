@@ -28,6 +28,13 @@
 #     wiring for the pre-publish `vercel inspect` diagnostic. Fail-open:
 #     when any is absent the diagnostic is skipped and the existing
 #     PAT/Blob publish flow works unchanged.
+#   MONID_API_KEY — optional Monid key (format monid_<stage>_<secret>) for the
+#     @monid-ai/cli free social/tool endpoints (sft /free/*). The CLI is
+#     installed every run; when the secret is present it is registered and
+#     activated in the local credential store (~/.config/monid, recreated per
+#     fresh runner). Fail-open: absent secret leaves the CLI installed but
+#     unauthenticated and never blocks `t3 serve`. The key is never written to
+#     cache/artifact — it is re-added from this secret each run.
 #
 # Resume: the final step always saves `git diff` -> work.patch + run metadata
 # -> state.json (pairing #token= redacted; the full URL only ever lives in
@@ -158,6 +165,7 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.PAT }}
       KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
       KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
+      MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
@@ -675,6 +683,34 @@ jobs:
           head -n 30 /tmp/agent-browser-doctor.log || true
           tail -n 30 /tmp/agent-browser-doctor.log || true
           test "${DOCTOR_STATUS:-0}" -eq 0
+
+      # Monid CLI (@monid-ai/cli) gives the remote agent Monid's free social
+      # and tool endpoints (sft /free/*, e.g. /free/tiktok/search). Install it
+      # every run and, when the MONID_API_KEY secret is present, register and
+      # activate it in the local credential store (~/.config/monid, recreated
+      # per fresh runner). The key is never written to cache/artifact; it is
+      # re-added from the secret each run. Fail-open throughout: a missing
+      # secret or a failed key add logs a warning but leaves the CLI installed
+      # and never blocks `t3 serve`.
+      - name: Install Monid CLI + configure API key
+        env:
+          MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
+        run: |
+          set -uo pipefail
+          npm install --global @monid-ai/cli
+          NPM_GLOBAL_BIN="$(npm prefix --global)/bin"
+          echo "$NPM_GLOBAL_BIN" >> "$GITHUB_PATH"
+          export PATH="$NPM_GLOBAL_BIN:$PATH"
+          command -v monid
+          monid --version || { echo "monid CLI not usable; continuing (fail-open)."; exit 0; }
+          if [ -z "${MONID_API_KEY:-}" ]; then
+            echo "MONID_API_KEY secret is not set; skipping Monid key registration (fail-open)."
+            exit 0
+          fi
+          echo "::add-mask::$MONID_API_KEY"
+          monid keys add --key "$MONID_API_KEY" --label "remote-t3" \
+            || echo "monid keys add failed; CLI stays unauthenticated (fail-open)."
+          monid keys list --json || true
 
       - name: Start t3 serve (port 3773)
         run: |
