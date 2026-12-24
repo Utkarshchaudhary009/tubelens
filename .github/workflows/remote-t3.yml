@@ -110,6 +110,15 @@
 # archive leaves the runner. Fail-open; a run that never opened the browser
 # keeps the prior backup instead of overwriting it.
 #
+# STORAGE PRUNE (generation-based, never age-based): every run writes a full
+# encrypted sqlite cache + artifact, so scripts/t3-storage-prune.sh runs at
+# the end and deletes only superseded T3 backup generations (keeping the
+# newest 2 per stream + branch). Because selection is by newest generation,
+# not by wall-clock age, a months-old "latest" backup is never deleted just
+# for being old; a copy is removed only after a newer backup exists. It only
+# touches t3-* cache prefixes and T3 artifact names — dependency weight
+# caches (caramel, kokoro, setup-python, bun) are untouched. Fail-open.
+#
 # PYBOOKAPI TTS (KOKORO + CARAMEL-2): the runner also starts pybookapi on
 # 127.0.0.1:8787 and tunnels it. Its .venv lives in the checkout and ALL its
 # dependencies regenerate on every run from requirements.txt AND
@@ -1792,6 +1801,18 @@ jobs:
         with:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
           key: t3-browser-${{ github.run_number }}
+
+      # Keep Actions storage bounded by pruning superseded backup generations
+      # (never by age: the newest copy per stream+branch survives even if it is
+      # months old). Runs after all saves so it only removes copies that a
+      # newer backup has superseded; fail-open.
+      - name: Prune superseded T3 caches and artifacts
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          KEEP_GENERATIONS: "2"
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-storage-prune.sh"
 
       # Start the next session only when this run passed the duplicate guard.
       # This keeps a yielding duplicate from spawning another duplicate.
