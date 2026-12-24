@@ -42,25 +42,24 @@
 # {tunnel_host, environment_id, minted_at} and scrubbed ~/.t3 snapshots
 # (keys matching token/auth/secret/password/etc. removed before persisting)
 # into cache key t3-work-<run_number> AND the t3-state artifact (7d), plus
-# the whole ~/.t3/userdata/statev2.sqlite AND the legacy state.sqlite
-# snapshotted via `.backup` and encrypted with the tunnel bearer
-# (TUNNEL_UPDATE_TOKEN) as the openssl passphrase ->
-# statev2.sqlite.enc + state.sqlite.enc in the private t3-sqlite-enc
-# artifact (1d) AND the t3-sqlite-<run_number> cache (restore-key prefix
-# t3-sqlite-, so chain gaps past the 1d artifact retention still find a
-# backup). T3 >= 0.1.x uses statev2.sqlite as its live DB and only imports
-# state.sqlite on first boot when statev2 is missing — so statev2 MUST be
-# carried forward or every new runner re-imports the stale V1 snapshot and
-# silently drops projects/threads/folders added in later runs. The next
-# chained run RESTORES that cache at job start (exact key t3-work-<prev
-# run> via the t3-work- restore-key prefix), `git apply work.patch ||
-# true`, copies the snapshots back to ~/.t3 (best-effort), and decrypts
-# both .enc files back to ~/.t3/userdata/ (best-effort, before `t3 serve`)
-# so auth_sessions and data carry forward. Artifact fallback: download
-# t3-state and `git apply work.patch` by hand. NEVER persisted in
-# plaintext: userdata/secrets/*, *-wal/-shm, userdata/logs/. The only
-# sqlite copies that leave the runner are the encrypted *.sqlite.enc
-# files (never the raw DBs). Antigravity OAuth tokens + provider state
+# the whole ~/.t3/userdata/statev2.sqlite snapshotted via `.backup` and
+# encrypted with the tunnel bearer (TUNNEL_UPDATE_TOKEN) as the openssl
+# passphrase -> statev2.sqlite.enc in the private t3-sqlite-enc artifact
+# (1d) AND the t3-sqlite-<run_number> cache (restore-key prefix t3-sqlite-,
+# so chain gaps past the 1d artifact retention still find a backup). T3
+# >= 0.1.x uses statev2.sqlite as its live DB; the legacy state.sqlite is
+# no longer backed up or carried forward (it is deleted on the runner so a
+# missing statev2 backup falls back to a clean identity instead of
+# re-importing a stale V1 snapshot). The next chained run RESTORES that
+# cache at job start (exact key t3-work-<prev run> via the t3-work-
+# restore-key prefix), `git apply work.patch || true`, copies the snapshots
+# back to ~/.t3 (best-effort), and decrypts statev2.sqlite.enc back to
+# ~/.t3/userdata/ (best-effort, before `t3 serve`) so auth_sessions and
+# data carry forward. Artifact fallback: download t3-state and `git apply
+# work.patch` by hand. NEVER persisted in plaintext: userdata/secrets/*,
+# *-wal/-shm, userdata/logs/. The only sqlite copies that leave the runner
+# are the encrypted statev2.sqlite.enc files (never the raw DBs).
+# Antigravity OAuth tokens + provider state
 # (~/.t3/userdata/providers/antigravity/*/{antigravity-acp,usage-home}
 # and ~/.gemini/antigravity-cli/*) are similarly archived and encrypted
 # with TUNNEL_UPDATE_TOKEN -> antigravity-auth.tar.enc in the private
@@ -89,6 +88,28 @@
 # the restore step (before `t3 serve`) re-clones from origin, re-applies the
 # diff, and `mkdir -p`s any remaining local-only root. Fail-open.
 #
+# T3 BROWSER SANDBOX: Ubuntu 24.04 blocks unprivileged user namespaces
+# (kernel.apparmor_restrict_unprivileged_userns=1), which made T3's preview
+# browser fail with PreviewBrowserHost.usernsRestricted / sandboxBlocked.
+# The "Configure T3 browser sandbox" step runs `sudo t3 browser setup
+# --base-dir ~/.t3` before `t3 serve`, installing the AppArmor profile for
+# T3's downloaded chrome-headless-shell binary. Fail-open: if setup fails the
+# server still starts, only the embedded preview browser is affected.
+#
+# BROWSER PROFILES (encrypted, cross-restart): T3's preview browser stores
+# Chrome user data under ~/.t3/userdata/server-browser/profiles (cookies,
+# saved logins, history, profile metadata) plus reported-profiles.json, and
+# agent-browser stores saved sessions/auth state under ~/.agent-browser.
+# scripts/t3-browser-profiles.sh archives those allowlists (caches, crash
+# dumps, launchers, locks, logs, *-wal/-shm/-journal excluded; SQLite DBs
+# snapshotted via `.backup`), encrypts with TUNNEL_UPDATE_TOKEN ->
+# browser-profiles.tar.enc in the private browser-profiles-enc artifact (1d)
+# AND the t3-browser-<run_number> cache (restore-key prefix t3-browser-), and
+# the next run decrypts + allowlist-validates it back to $HOME before
+# `t3 serve` (cache first, prior-run artifact fallback). Only the encrypted
+# archive leaves the runner. Fail-open; a run that never opened the browser
+# keeps the prior backup instead of overwriting it.
+#
 # PYBOOKAPI TTS (KOKORO + CARAMEL-2): the runner also starts pybookapi on
 # 127.0.0.1:8787 and tunnels it. Its .venv lives in the checkout and ALL its
 # dependencies regenerate on every run from requirements.txt AND
@@ -108,7 +129,8 @@
 #
 # ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
 # doubles as the openssl passphrase for *.sqlite.enc, antigravity-auth.tar.enc,
-# and global-opencode.tar.enc (no second secret to manage). Rotating
+# global-opencode.tar.enc, and browser-profiles.tar.enc (no second secret to
+# manage). Rotating
 # TUNNEL_UPDATE_TOKEN invalidates older *.enc backups (decrypt just
 # fails fail-open -> fresh identity / re-login), which is safe. Short-lived
 # pairing tokens (~5min) are still re-minted fresh every run and are never
@@ -166,6 +188,7 @@ jobs:
       KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
       KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
       MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
+      Z_AI_API_KEY: ${{ secrets.Z_AI_API_KEY }}
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
@@ -226,8 +249,7 @@ jobs:
       # run's own pid/ports. t3-runtime.json is debug/history for chained
       # runs — logged when present. NEVER restores plaintext secrets, raw
       # sqlite (-wal/-shm), or logs — the only sqlite carried over is the
-      # encrypted statev2.sqlite.enc + state.sqlite.enc backups (see the
-      # restore step below).
+      # encrypted statev2.sqlite.enc backup (see the restore step below).
       - name: Restore t3 runtime files
         run: |
           mkdir -p ~/.t3/userdata ~/.t3/caches || true
@@ -245,9 +267,7 @@ jobs:
       - name: Restore encrypted sqlite (cache)
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
-            ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
+          path: ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
           key: t3-sqlite-${{ github.run_number }}
           restore-keys: |
             t3-sqlite-
@@ -267,10 +287,8 @@ jobs:
           DIR="$GITHUB_WORKSPACE/.sqlite-restore"
           mkdir -p "$DIR" || true
           # statev2.sqlite is T3's live DB, so only its presence means the
-          # cache actually carried current state. A cache that has only the
-          # legacy state.sqlite.enc (e.g. from a pre-statev2 run, or a save
-          # that missed v2) must still fall through to the artifact, which
-          # may hold a newer/complete pair.
+          # cache actually carried current state; otherwise fall through to
+          # the artifact, which may hold a complete backup.
           if [ -s "$DIR/statev2.sqlite.enc" ]; then
             echo "Cache already supplied statev2.sqlite.enc; skipping artifact download."
             exit 0
@@ -292,7 +310,7 @@ jobs:
               continue
             fi
             if gh run download "$ID" -n t3-sqlite-enc -D "$DIR" 2>/dev/null \
-              && { [ -s "$DIR/statev2.sqlite.enc" ] || [ -s "$DIR/state.sqlite.enc" ]; }; then
+              && [ -s "$DIR/statev2.sqlite.enc" ]; then
               echo "Downloaded t3-sqlite-enc from prior run $ID."
               chmod 600 "$DIR"/*.sqlite.enc 2>/dev/null || true
               exit 0
@@ -301,14 +319,14 @@ jobs:
           echo "No prior t3-sqlite-enc artifact found; starting with fresh identity (fail-open)."
           exit 0
 
-      # Decrypt statev2.sqlite.enc + state.sqlite.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to ~/.t3/userdata/ BEFORE `t3 serve`
-      # starts. statev2 is T3's live DB; state.sqlite is only the legacy
-      # import source for a first boot. Fail-open per file: missing
-      # token/artifact, corrupt backup, or decrypt failure just means a
-      # fresh identity — always `exit 0`. openssl only (-pass env: keeps
-      # the passphrase out of ps/logs); no gpg path.
-      - name: Restore encrypted sqlite (statev2 + state.sqlite)
+      # Decrypt statev2.sqlite.enc (passphrase = TUNNEL_UPDATE_TOKEN) back
+      # to ~/.t3/userdata/ BEFORE `t3 serve` starts. statev2 is T3's live
+      # DB; the legacy state.sqlite is removed so a missing backup starts a
+      # fresh identity instead of importing a stale V1 snapshot. Fail-open:
+      # missing token/artifact, corrupt backup, or decrypt failure just
+      # means a fresh identity — always `exit 0`. openssl only (-pass env:
+      # keeps the passphrase out of ps/logs); no gpg path.
+      - name: Restore encrypted sqlite (statev2)
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: |
@@ -325,8 +343,9 @@ jobs:
             exit 0
           fi
           mkdir -p ~/.t3/userdata || true
+          rm -f ~/.t3/userdata/state.sqlite ~/.t3/userdata/state.sqlite-wal ~/.t3/userdata/state.sqlite-shm
           RESTORED=0
-          for NAME in statev2.sqlite state.sqlite; do
+          for NAME in statev2.sqlite; do
             ENC="$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc"
             if [ ! -s "$ENC" ]; then
               echo "No $NAME.enc backup; skipping."
@@ -354,12 +373,9 @@ jobs:
             echo "No encrypted sqlite backup restored; starting with fresh identity."
           fi
           # Visibility for future data-loss reports: statev2 is the live DB.
-          # If only state.sqlite exists here, T3 will import the frozen
-          # legacy snapshot and every project/thread added after the v2
-          # migration is silently absent.
-          ls -l "$HOME/.t3/userdata/statev2.sqlite" "$HOME/.t3/userdata/state.sqlite" 2>/dev/null || true
+          ls -l "$HOME/.t3/userdata/statev2.sqlite" 2>/dev/null || true
           if [ ! -s "$HOME/.t3/userdata/statev2.sqlite" ]; then
-            echo "::warning::No statev2.sqlite restored; T3 will re-import legacy state.sqlite and recent projects/threads will be missing."
+            echo "::warning::No statev2.sqlite restored; starting with a fresh identity (legacy state.sqlite removed)."
           fi
 
       # Best-effort restore of the previous run's encrypted Antigravity auth
@@ -561,6 +577,34 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-global-opencode.sh" restore
 
+      # Best-effort restore of the previous run's encrypted browser state
+      # (~/.t3/userdata/server-browser/{profiles,reported-profiles.json} +
+      # ~/.agent-browser) via cache (exact key t3-browser-<this run> misses;
+      # the t3-browser- prefix matches the newest prior run). Fail-open: a
+      # miss or corrupt entry falls through to the prior-run artifact download
+      # in the restore step below. Only browser-profiles.tar.enc ever enters
+      # cache — never plaintext profiles or cookies.
+      - name: Restore encrypted browser profiles (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
+          key: t3-browser-${{ github.run_number }}
+          restore-keys: |
+            t3-browser-
+
+      # Decrypt + allowlist-validate browser-profiles.tar.enc (passphrase =
+      # TUNNEL_UPDATE_TOKEN) back to $HOME BEFORE `t3 serve`. Rejects path
+      # traversal, absolute paths, symlinks, non-files, and oversized members;
+      # installs atomically per file (0600). Fail-open throughout.
+      - name: Restore encrypted browser profiles
+        if: always()
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" restore
+
       # Best-effort recreate of t3 worktrees from the origin
       # backup/t3code/* branches saved by prior runs. Fail-open: missing
       # branches, fetch failures, or `git worktree add` errors just mean
@@ -711,6 +755,42 @@ jobs:
           monid keys add --key "$MONID_API_KEY" --label "remote-t3" \
             || echo "monid keys add failed; CLI stays unauthenticated (fail-open)."
           monid keys list --json || true
+
+      - name: Check Z.AI key for GLM ACP (fail-open)
+        env:
+          Z_AI_API_KEY: ${{ secrets.Z_AI_API_KEY }}
+        run: |
+          set -uo pipefail
+          if [ -z "${Z_AI_API_KEY:-}" ]; then
+            echo "Z_AI_API_KEY is not set; GLM ACP will be unauthenticated. Continuing (fail-open)."
+            exit 0
+          fi
+          echo "::add-mask::$Z_AI_API_KEY"
+          echo "Z_AI_API_KEY is present and masked; t3 serve will inherit it. Value not printed."
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
+      # which makes T3's preview browser fail (usernsRestricted /
+      # sandboxBlocked). `t3 browser setup` installs and loads the AppArmor
+      # profile for T3's chrome-headless-shell binary. Fail-open: the server
+      # still starts if setup fails; only the preview browser is affected.
+      - name: Configure T3 browser sandbox (AppArmor userns)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if ! command -v t3 >/dev/null 2>&1; then
+            echo "::warning::t3 CLI missing; skipping browser sandbox setup (fail-open)."
+            exit 0
+          fi
+          if ! command -v sudo >/dev/null 2>&1; then
+            echo "::warning::sudo missing; skipping T3 browser sandbox setup (fail-open)."
+            exit 0
+          fi
+          if sudo env "PATH=$PATH" t3 browser setup --base-dir "$HOME/.t3"; then
+            echo "T3 browser sandbox configured via AppArmor profile."
+          else
+            echo "::warning::t3 browser setup failed; T3 preview browser may stay sandbox-blocked (fail-open)."
+          fi
+          exit 0
 
       - name: Start t3 serve (port 3773)
         run: |
@@ -1158,7 +1238,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!state.sqlite.enc' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1353,8 +1433,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Snapshot the WHOLE sqlite DBs (statev2.sqlite = T3's live DB,
-      # state.sqlite = legacy import source) via `.backup` to temp files —
+      # Snapshot the sqlite DB (statev2.sqlite = T3's live DB; legacy
+      # state.sqlite is no longer backed up) via `.backup` to a temp file —
       # never the live files: `t3 serve` keeps writing, so checkpoint +
       # raw-copy risks a torn DB — then encrypt each snapshot with the
       # tunnel bearer as the openssl passphrase (-pass env: keeps it out of
@@ -1362,7 +1442,7 @@ jobs:
       # encrypt failure just skips that DB's backup (fresh identity next
       # run). Only *.sqlite.enc leaves the runner — never the plaintext DBs,
       # -wal/-shm, or userdata/secrets/*.
-      - name: Save encrypted sqlite (statev2 + state.sqlite)
+      - name: Save encrypted sqlite (statev2)
         id: sqlite_enc
         if: always()
         env:
@@ -1382,7 +1462,7 @@ jobs:
           fi
           mkdir -p "$GITHUB_WORKSPACE/.sqlite-restore" || true
           HAVE=0
-          for NAME in statev2.sqlite state.sqlite; do
+          for NAME in statev2.sqlite; do
             DB="$HOME/.t3/userdata/$NAME"
             OUT="$GITHUB_WORKSPACE/$NAME.enc"
             if [ ! -s "$DB" ]; then
@@ -1439,9 +1519,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: t3-sqlite-enc
-          path: |
-            statev2.sqlite.enc
-            state.sqlite.enc
+          path: statev2.sqlite.enc
           if-no-files-found: warn
           retention-days: 1
 
@@ -1455,9 +1533,7 @@ jobs:
         if: always() && steps.sqlite_enc.outputs.have == '1'
         uses: actions/cache/save@v4
         with:
-          path: |
-            ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
-            ${{ github.workspace }}/.sqlite-restore/state.sqlite.enc
+          path: ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
           key: t3-sqlite-${{ github.run_number }}
 
       # Snapshot Antigravity OAuth tokens + ACP/CLI auth state into a tar.gz
@@ -1683,6 +1759,39 @@ jobs:
         with:
           path: ${{ github.workspace }}/.global-opencode-restore/global-opencode.tar.enc
           key: t3-global-${{ github.run_number }}
+
+      # Snapshot T3's headless Chrome profiles (cookies, saved logins, history,
+      # metadata) + agent-browser saved state into browser-profiles.tar.enc
+      # encrypted with TUNNEL_UPDATE_TOKEN. Excludes caches/locks/logs and
+      # snapshots SQLite DBs via `.backup`; only the encrypted archive leaves
+      # the runner. Fail-open; a run with no browser data keeps the prior
+      # backup instead of overwriting it.
+      - name: Save encrypted browser profiles
+        id: browser_profiles_enc
+        if: always()
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" backup
+
+      - name: Upload encrypted browser profiles (private)
+        if: always() && steps.browser_profiles_enc.outputs.artifact_have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-profiles-enc
+          path: browser-profiles.tar.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+      # Cache copy so a >1d chain gap still finds a backup via the t3-browser-
+      # restore-key prefix (the artifact above is only 1d). Same path the
+      # restore step reads (.browser-profiles-restore/browser-profiles.tar.enc).
+      - name: Save encrypted browser profiles to cache
+        if: always() && steps.browser_profiles_enc.outputs.cache_have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
+          key: t3-browser-${{ github.run_number }}
 
       # Start the next session only when this run passed the duplicate guard.
       # This keeps a yielding duplicate from spawning another duplicate.
