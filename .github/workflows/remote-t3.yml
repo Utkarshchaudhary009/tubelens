@@ -78,6 +78,17 @@
 # opencode-ai install). Repo AGENTS.md + .opencode/skills/ need no help —
 # they are versioned and always restored by checkout/work.patch.
 #
+# BLOOD TOOLCHAIN: Blood projects (e.g. yt-blood) need the compiler from
+# anomalyco/blood, which a fresh runner does not have. The workflow installs
+# it every run with the official installer (SHA256-verified; skips the
+# download when the latest release is already installed) and exports
+# ~/.blood/bin via GITHUB_PATH so `t3 serve` + agents inherit `blood` on PATH.
+# ~/.blood and ~/.cache/blood are also cached under blood-toolchain-<os>-
+# <run_number> (restore prefix blood-toolchain-<os>-, prune keeps newest 2),
+# so updates and compile caches survive the 5h chain. Fail-open: installer
+# failure warns, uses the cached toolchain if present, and never blocks
+# `t3 serve`.
+#
 # EXTRA PROJECT WORKSPACES: statev2.sqlite also lists projects whose roots are
 # NOT the tubelens checkout or a worktree (user repos cloned under
 # /home/runner/work/<repo>, plus local ~/.t3/scratch|projects roots). A fresh
@@ -736,6 +747,48 @@ jobs:
           head -n 30 /tmp/agent-browser-doctor.log || true
           tail -n 30 /tmp/agent-browser-doctor.log || true
           test "${DOCTOR_STATUS:-0}" -eq 0
+
+      # Blood (blood-lang.org, anomalyco/blood) is the compiler for Blood
+      # projects such as yt-blood. A fresh runner has no toolchain, so restore
+      # the previous run's ~/.blood toolchains + ~/.cache/blood from cache and
+      # then run the official installer on every run: it verifies SHA256 and
+      # archive safety, skips downloading when the latest release is already
+      # present, and picks up new releases automatically. ~/.blood/bin goes on
+      # GITHUB_PATH so `t3 serve` and its agents get `blood` on PATH. Fail-open:
+      # a failed update warns and falls back to the cached binary (or continues
+      # without Blood) and never blocks `t3 serve`.
+      - name: Restore Blood toolchain (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-toolchain-${{ runner.os }}-${{ github.run_number }}
+          restore-keys: |
+            blood-toolchain-${{ runner.os }}-
+
+      - name: Install Blood toolchain
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.cache/blood" || true
+          if [ -x "$HOME/.blood/bin/blood" ]; then
+            echo "Cached Blood toolchain: $(blood --version || true)"
+          fi
+          TMP="$(mktemp -d /tmp/blood-install-XXXXXX)"
+          if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 \
+              https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+              -o "$TMP/install.sh" \
+            && sh "$TMP/install.sh"; then
+            command -v blood || true
+            blood --version || echo "::warning::Blood installed but --version failed (fail-open)."
+          elif [ -x "$HOME/.blood/bin/blood" ]; then
+            echo "::warning::Blood update failed; continuing with cached $(blood --version)."
+          else
+            echo "::warning::Blood install failed; continuing without blood (fail-open)."
+          fi
+          rm -rf "$TMP" || true
 
       # Monid CLI (@monid-ai/cli) gives the remote agent Monid's free social
       # and tool endpoints (sft /free/*, e.g. /free/tiktok/search). Install it
@@ -1801,6 +1854,19 @@ jobs:
         with:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
           key: t3-browser-${{ github.run_number }}
+
+      # Persist the Blood toolchain + compile cache for the next chained run.
+      # Public compiler binaries/cache only (no secrets); prefix-keyed like
+      # t3-work so the newest generation restores and prune keeps the last 2.
+      - name: Save Blood toolchain to cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-toolchain-${{ runner.os }}-${{ github.run_number }}
 
       # Keep Actions storage bounded by pruning superseded backup generations
       # (never by age: the newest copy per stream+branch survives even if it is
