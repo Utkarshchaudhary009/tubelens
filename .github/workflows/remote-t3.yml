@@ -212,6 +212,8 @@ jobs:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+      UI_LAB_URL: https://ui-lab-psi.vercel.app
+      UI_LAB_TOKEN: ${{ secrets.UI_LAB_TOKEN }}
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true"
     steps:
       - uses: actions/checkout@v4
