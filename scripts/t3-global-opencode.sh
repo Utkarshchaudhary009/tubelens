@@ -101,12 +101,14 @@ do_backup() {
   local tmp
   tmp="$(mktemp /tmp/global-opencode-XXXXXX.tar.gz 2>/dev/null || echo /tmp/global-opencode.tar.gz)"
   rm -f "$tmp"
-  # Build the member list from regular files + dirs only, so a stray symlink
-  # inside a skill (e.g. -> /etc/passwd) can never poison the archive; the
-  # restore-side allowlist still rejects links defensively.
+  # Build the member list from regular files only (`find -H` dereferences
+  # top-level symlinks such as ~/.config/opencode/skills -> ~/.agents/skills
+  # without following nested symlinks inside a skill, and omitting dir entries
+  # ensures GNU tar never emits a symlink entry for `skills` itself). The
+  # restore-side allowlist still rejects links defensively and creates parents.
   local list="$tmp.list"
   rm -f "$list"
-  if ! (cd "$GLOBAL_DIR" && find "${present[@]}" \( -type f -o -type d \) -print0 \
+  if ! (cd "$GLOBAL_DIR" && find -H "${present[@]}" -type f -print0 \
       | grep -zvE '(^|/)(auth\.json|node_modules|\.git)(/|$)|(^|/)[^/]*\.enc$|~$' > "$list" 2>/dev/null); then
     skip "could not list global config files; skipping backup (fail-open)"
     rm -f "$tmp" "$list"

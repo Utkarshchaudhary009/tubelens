@@ -81,8 +81,13 @@
 # decrypts + allowlist-validates it back to ~/.config/opencode before
 # `t3 serve`. auth.json / node_modules / package*.json are never carried
 # (credentials stay in the sqlite/opencode caches; deps regenerate via the
-# opencode-ai install). Repo AGENTS.md + .opencode/skills/ need no help —
-# they are versioned and always restored by checkout/work.patch.
+# opencode-ai install). Shared global skills live in ~/.agents/skills and
+# scripts/t3-shared-skills.sh symlinks them into OpenCode, Codex (preserving
+# ~/.codex/skills/.system/), and Antigravity (global + per-profile roots),
+# consolidating any newly created skills before backup (`find -H` carries them
+# inside global-opencode.tar.enc). Repo AGENTS.md + .opencode/skills/ +
+# .agents/skills/ need no help — they are versioned and always restored by
+# checkout/work.patch.
 #
 # BLOOD TOOLCHAIN: Blood projects (e.g. yt-blood) need the compiler from
 # anomalyco/blood, which a fresh runner does not have. The workflow installs
@@ -487,6 +492,17 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-global-opencode.sh" restore
+
+      # Ensure ~/.agents/skills is the single canonical global skills folder
+      # symlinked into OpenCode (~/.config/opencode/skills), Codex
+      # (~/.codex/skills/<name>, preserving .system/), and Antigravity
+      # (~/.gemini/config/skills, ~/.gemini/antigravity-cli/skills, and
+      # per-profile config/skills). Runs after all auth/opencode restores and
+      # before `t3 serve`. Fail-open.
+      - name: Link shared ~/.agents/skills across providers
+        if: always()
+        continue-on-error: true
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
 
       # Best-effort restore of the previous run's encrypted browser state
       # (~/.t3/userdata/server-browser/{profiles,reported-profiles.json} +
@@ -1598,6 +1614,14 @@ jobs:
       # global-opencode.tar.enc leaves the runner — never plaintext, and never
       # auth.json / node_modules / package*.json (see the script header).
       # Fail-open: missing token/files just skips the backup.
+      # Consolidate any skills created inside provider dirs back into
+      # ~/.agents/skills before global-opencode.tar.enc archives them via
+      # `find -H` through ~/.config/opencode/skills. Fail-open.
+      - name: Consolidate shared ~/.agents/skills before backup
+        if: always()
+        continue-on-error: true
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
+
       - name: Save encrypted global opencode config
         id: global_opencode_enc
         if: always()
