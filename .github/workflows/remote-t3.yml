@@ -1523,11 +1523,26 @@ jobs:
             fi
             if [ ! -s "$TMP" ] && command -v python3 >/dev/null 2>&1; then
               python3 - "$DB" "$TMP" <<'EOF' 2>/dev/null || echo "python sqlite backup failed for $NAME (fail-open)."
-          import sqlite3, sys
-          src = sqlite3.connect(sys.argv[1])
+          import sqlite3, sys, time
+          src = sqlite3.connect(sys.argv[1], timeout=2)
           dst = sqlite3.connect(sys.argv[2])
+          busy_since = None
+          hard_deadline = time.monotonic() + 30.0
+          sql_ok = getattr(sqlite3, "SQLITE_OK", 0)
+          def progress(status, _remaining, _total):
+            nonlocal busy_since
+            now = time.monotonic()
+            if now >= hard_deadline:
+              raise TimeoutError("sqlite backup timed out")
+            if status != sql_ok:
+              if busy_since is None:
+                busy_since = now
+              elif now - busy_since >= 5.0:
+                raise TimeoutError("sqlite backup busy-locked")
+            else:
+              busy_since = None
           with dst:
-            src.backup(dst)
+            src.backup(dst, pages=64, progress=progress, sleep=0.05)
           src.close()
           dst.close()
           EOF
@@ -1722,9 +1737,49 @@ jobs:
         id: browser_profiles_enc
         if: always()
         continue-on-error: true
+        timeout-minutes: 5
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-        run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" backup
+        run: |
+          # Ask T3's headless Chrome processes to flush WALs and release
+          # exclusive SQLite locks (e.g. Default/DIPS) before archiving.
+          python3 - <<'EOF' || true
+          import os, signal, time
+          needle = os.path.join(os.path.expanduser("~"), ".t3", "userdata", "server-browser")
+          pids = []
+          for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+              continue
+            pid = int(entry)
+            if pid == os.getpid():
+              continue
+            try:
+              with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore")
+            except OSError:
+              continue
+            if "chrome-headless-shell" in cmd and needle in cmd:
+              pids.append(pid)
+          for pid in pids:
+            try:
+              os.kill(pid, signal.SIGTERM)
+            except OSError:
+              pass
+          deadline = time.monotonic() + 5.0
+          while pids and time.monotonic() < deadline:
+            alive = []
+            for pid in pids:
+              try:
+                os.kill(pid, 0)
+                alive.append(pid)
+              except OSError:
+                pass
+            if not alive:
+              break
+            pids = alive
+            time.sleep(0.1)
+          EOF
+          bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" backup
 
       - name: Upload encrypted browser profiles (private)
         if: always() && steps.browser_profiles_enc.outputs.artifact_have == '1'

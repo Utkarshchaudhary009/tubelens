@@ -73,7 +73,7 @@ do_backup() {
   rm -f "$tmp"
   local rc=0
   python3 - "$HOME" "$tmp" "$MAX_MEMBER_BYTES" <<'EOF' || rc=$?
-import os, stat, sqlite3, sys, tarfile, tempfile
+import os, stat, sqlite3, sys, tarfile, tempfile, time
 from pathlib import Path
 
 home, archive, max_member = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -178,10 +178,27 @@ def snapshot_sqlite(path):
     dst = None
     try:
         uri = Path(path).resolve().as_uri() + "?mode=ro"
-        src = sqlite3.connect(uri, uri=True, timeout=2)
+        src = sqlite3.connect(uri, uri=True, timeout=0.5)
         dst = sqlite3.connect(tmp_path)
+        busy_since = None
+        hard_deadline = time.monotonic() + 30.0
+        sql_ok = getattr(sqlite3, "SQLITE_OK", 0)
+
+        def progress(status, _remaining, _total):
+            nonlocal busy_since
+            now = time.monotonic()
+            if now >= hard_deadline:
+                raise TimeoutError(f"sqlite backup timed out for {path}")
+            if status != sql_ok:
+                if busy_since is None:
+                    busy_since = now
+                elif now - busy_since >= 1.5:
+                    raise TimeoutError(f"sqlite backup busy-locked for {path}")
+            else:
+                busy_since = None
+
         with dst:
-            src.backup(dst)
+            src.backup(dst, pages=64, progress=progress, sleep=0.05)
         dst.close()
         dst = None
         src.close()
