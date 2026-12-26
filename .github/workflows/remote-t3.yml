@@ -71,11 +71,6 @@
 # encrypted by scripts/t3-codex-auth.sh with TUNNEL_UPDATE_TOKEN ->
 # codex-auth.tar.enc in the private codex-auth-enc artifact (1d) AND
 # t3-codex-<run_number>-<attempt> cache (restore-key prefix t3-codex-).
-# Gemini CLI OAuth auth (~/.gemini/oauth_creds.json, google_accounts.json,
-# settings.json) is archived and encrypted by scripts/t3-gemini-cli-auth.sh
-# with TUNNEL_UPDATE_TOKEN -> gemini-cli-auth.tar.enc in the private
-# gemini-cli-auth-enc artifact (1d) AND t3-gemini-cli-<run_number>-<attempt>
-# cache (restore-key prefix t3-gemini-cli-).
 #
 # GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
 # AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
@@ -226,7 +221,6 @@ jobs:
       UI_LAB_URL: https://ui-lab-psi.vercel.app
       UI_LAB_TOKEN: ${{ secrets.UI_LAB_TOKEN }}
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true"
-      GEMINI_FORCE_FILE_STORAGE: "true"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -463,32 +457,6 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-codex-auth.sh" restore
-
-      # Best-effort restore of the previous run's encrypted Gemini CLI OAuth
-      # auth backup via cache (exact key t3-gemini-cli-<run>-<attempt> misses;
-      # the t3-gemini-cli- prefix matches the newest prior attempt/run).
-      # Fail-open: a miss or corrupt cache entry falls through to the prior-run
-      # artifact download below. Only gemini-cli-auth.tar.enc ever enters
-      # cache — never plaintext.
-      - name: Restore encrypted gemini cli auth (cache)
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/.gemini-cli-restore/gemini-cli-auth.tar.enc
-          key: t3-gemini-cli-${{ github.run_number }}-${{ github.run_attempt }}
-          restore-keys: |
-            t3-gemini-cli-
-
-      # Decrypt + allowlist-validate gemini-cli-auth.tar.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to ~/.gemini BEFORE `t3 serve` (cache first,
-      # prior-run gemini-cli-auth-enc artifact fallback). Atomic per-file
-      # install (0600); fail-open throughout.
-      - name: Restore encrypted gemini cli auth
-        continue-on-error: true
-        env:
-          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-          GH_TOKEN: ${{ secrets.PAT || github.token }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-        run: bash "$GITHUB_WORKSPACE/scripts/t3-gemini-cli-auth.sh" restore
 
       # Best-effort restore of the previous run's encrypted global OpenCode
       # config (AGENTS.md / CLAUDE.md / skills / agents / commands) via cache
@@ -1267,7 +1235,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!gemini-cli-auth.tar.enc' ':!.gemini-cli-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1623,35 +1591,6 @@ jobs:
         with:
           path: ${{ github.workspace }}/.codex-restore/codex-auth.tar.enc
           key: t3-codex-${{ github.run_number }}-${{ github.run_attempt }}
-
-      # Snapshot Gemini CLI OAuth auth (~/.gemini/oauth_creds.json,
-      # google_accounts.json, settings.json) into gemini-cli-auth.tar.enc
-      # encrypted with TUNNEL_UPDATE_TOKEN via scripts/t3-gemini-cli-auth.sh.
-      # Only the encrypted archive leaves the runner; fail-open throughout and
-      # never overwrites a prior backup on empty/invalid/missing auth files.
-      - name: Save encrypted gemini cli auth
-        id: gemini_cli_auth_enc
-        if: always()
-        continue-on-error: true
-        env:
-          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-        run: bash "$GITHUB_WORKSPACE/scripts/t3-gemini-cli-auth.sh" backup
-
-      - name: Upload encrypted gemini cli auth (private)
-        if: always() && steps.gemini_cli_auth_enc.outputs.artifact_have == '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: gemini-cli-auth-enc
-          path: gemini-cli-auth.tar.enc
-          if-no-files-found: warn
-          retention-days: 1
-
-      - name: Save encrypted gemini cli auth to cache
-        if: always() && steps.gemini_cli_auth_enc.outputs.cache_have == '1'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ github.workspace }}/.gemini-cli-restore/gemini-cli-auth.tar.enc
-          key: t3-gemini-cli-${{ github.run_number }}-${{ github.run_attempt }}
 
       # Snapshot the GLOBAL OpenCode config (~/.config/opencode AGENTS.md,
       # CLAUDE.md, skills/, agents/, commands/, opencode.json(c)) so user edits
