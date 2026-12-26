@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+# t3-gemini-cli-auth.sh — carry encrypted Google Gemini CLI OAuth auth across
+# ephemeral remote-t3 runner restarts.
+#
+# Archives Gemini CLI's portable credential/account files under ~/.gemini
+# (separate from t3-antigravity-auth.sh, which covers ~/.gemini/antigravity-cli
+# and ~/.gemini/jetski-standalone-oauth-token):
+#   - ~/.gemini/oauth_creds.json (Google OAuth credentials)
+#   - ~/.gemini/google_accounts.json (active/cached Google account metadata)
+#   - ~/.gemini/settings.json (Gemini CLI settings incl. selected auth type)
+#
+# Note: keep GEMINI_FORCE_ENCRYPTED_FILE_STORAGE unset/false so Gemini CLI
+# writes portable oauth_creds.json rather than hostname-bound
+# gemini-credentials.json (which cannot decrypt on a new runner hostname).
+# This script encrypts the tar.gz with TUNNEL_UPDATE_TOKEN before it leaves
+# the runner.
+#
+# Uses the same helper-script pattern and TUNNEL_UPDATE_TOKEN openssl
+# passphrase as t3-antigravity-auth.sh, t3-codex-auth.sh,
+# t3-global-opencode.sh, and t3-browser-profiles.sh.
+#
+# Usage:
+#   scripts/t3-gemini-cli-auth.sh backup
+#     Validates every matched auth/state file in memory (requires a valid
+#     oauth_creds.json), packages exact validated bytes into a tar.gz, and
+#     encrypts with TUNNEL_UPDATE_TOKEN
+#     -> $GITHUB_WORKSPACE/.gemini-cli-restore/gemini-cli-auth.tar.enc
+#     + $GITHUB_WORKSPACE/gemini-cli-auth.tar.enc (artifact copy).
+#     Writes artifact_have=1 / cache_have=1 to $GITHUB_OUTPUT when set.
+#   scripts/t3-gemini-cli-auth.sh restore
+#     Decrypt + allowlist-validate (rejects path traversal, absolute paths,
+#     symlinks, hardlinks, non-files, oversized members, invalid JSON) and
+#     atomically install each file back under $HOME (0600, parent dir 0700).
+#     Falls back from cache to prior runs' gemini-cli-auth-enc artifacts. Runs
+#     before `t3 serve`.
+#
+# Environment:
+#   GITHUB_WORKSPACE       required.
+#   HOME                   source/destination root (overridable for tests).
+#   TUNNEL_UPDATE_TOKEN    openssl passphrase; missing openssl/token = skip.
+#   GH_TOKEN               used for prior-run artifact fallback on restore.
+#   GITHUB_RUN_ID          skipped during prior-run artifact fallback.
+#
+# Fail-open: never persists plaintext, never deletes/overwrites prior backups
+# on missing/empty/invalid local auth files, and always exits 0 on restore
+# (backup exits 2 when nothing valid is saved or save is aborted).
+set -u
+
+MODE="${1:-}"
+if [ -z "${GITHUB_WORKSPACE:-}" ]; then
+  echo "t3-gemini-cli-auth: GITHUB_WORKSPACE not set; skipping."
+  exit 0
+fi
+
+ENC_NAME="gemini-cli-auth.tar.enc"
+ARTIFACT_NAME="gemini-cli-auth-enc"
+CACHE_DIR="$GITHUB_WORKSPACE/.gemini-cli-restore"
+CACHE_ENC="$CACHE_DIR/$ENC_NAME"
+ART_ENC="$GITHUB_WORKSPACE/$ENC_NAME"
+MAX_MEMBER_BYTES=$((1 * 1024 * 1024))
+MAX_TOTAL_BYTES=$((5 * 1024 * 1024))
+
+log() { echo "t3-gemini-cli-auth: $*"; }
+skip() { echo "t3-gemini-cli-auth: $* (continuing)"; }
+
+mask_token() {
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+    echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
+  fi
+}
+
+have_enc_tools() {
+  if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+    skip "TUNNEL_UPDATE_TOKEN not set; skipping $MODE (fail-open)"
+    return 1
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    skip "openssl missing; skipping $MODE (fail-open)"
+    return 1
+  fi
+  return 0
+}
+
+do_backup() {
+  mask_token
+  have_enc_tools || return 0
+  umask 077
+
+  local tmp enc_tmp rc
+  tmp="$(mktemp /tmp/gemini-cli-auth-save-XXXXXX.tar.gz 2>/dev/null || echo /tmp/gemini-cli-auth-save.tar.gz)"
+  enc_tmp="$(mktemp /tmp/gemini-cli-auth-enc-XXXXXX.enc 2>/dev/null || echo /tmp/gemini-cli-auth-enc.enc)"
+  rm -f "$tmp" "$enc_tmp"
+
+  rc=0
+  python3 - "$HOME" "$tmp" "$MAX_MEMBER_BYTES" "$MAX_TOTAL_BYTES" <<'EOF' || rc=$?
+import io, json, os, sys, tarfile
+
+home, archive = sys.argv[1], sys.argv[2]
+max_member, max_total = int(sys.argv[3]), int(sys.argv[4])
+home_real = os.path.realpath(home)
+
+def safe_regular_file(full):
+    if os.path.islink(full) or not os.path.isfile(full):
+        return False
+    real = os.path.realpath(full)
+    return real.startswith(home_real + os.sep)
+
+def valid_oauth_creds(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    for field in ("refresh_token", "access_token", "id_token"):
+        val = data.get(field)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+def valid_json_object(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(data, dict)
+
+files = [
+    (".gemini/oauth_creds.json", valid_oauth_creds, True),
+    (".gemini/google_accounts.json", valid_json_object, False),
+    (".gemini/settings.json", valid_json_object, False),
+]
+
+entries = {}
+total = 0
+
+oauth_path = os.path.join(home, ".gemini/oauth_creds.json")
+if not os.path.lexists(oauth_path):
+    enc_store = os.path.join(home, ".gemini/gemini-credentials.json")
+    if os.path.exists(enc_store):
+        print(
+            "Found hostname-bound .gemini/gemini-credentials.json without oauth_creds.json; "
+            "unset GEMINI_FORCE_ENCRYPTED_FILE_STORAGE so portable oauth_creds.json is saved."
+        )
+    else:
+        print("No Gemini CLI oauth_creds.json found; skipping backup (preserving prior cache/artifact).")
+    sys.exit(2)
+
+for rel, validator, required in files:
+    full = os.path.join(home, rel)
+    if not os.path.lexists(full):
+        if required:
+            print(f"Missing required Gemini CLI auth file: {full}; aborting save.")
+            sys.exit(2)
+        continue
+    if not safe_regular_file(full):
+        print(f"Unsafe Gemini CLI auth path: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    try:
+        with open(full, "rb") as f:
+            raw = f.read()
+    except OSError:
+        print(f"Unreadable Gemini CLI auth file: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    if not raw or len(raw) > max_member or not validator(raw):
+        print(f"Invalid/empty Gemini CLI auth file: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    total += len(raw)
+    if total > max_total:
+        print("Gemini CLI auth archive exceeds total size limit; aborting save.")
+        sys.exit(2)
+    entries[rel] = raw
+
+with tarfile.open(archive, "w:gz") as tf:
+    for rel, raw in sorted(entries.items()):
+        ti = tarfile.TarInfo(rel)
+        ti.size = len(raw)
+        ti.mode = 0o600
+        tf.addfile(ti, io.BytesIO(raw))
+print(f"Packaged {len(entries)} Gemini CLI auth/state file(s).")
+EOF
+
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp" "$enc_tmp"
+    if [ "$rc" -eq 2 ]; then
+      return 2
+    fi
+    skip "archive creation failed; skipping backup (fail-open)"
+    return 0
+  fi
+
+  if ! openssl enc -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN \
+      -in "$tmp" -out "$enc_tmp" 2>/dev/null || [ ! -s "$enc_tmp" ]; then
+    skip "openssl encrypt failed; skipping backup (fail-open)"
+    rm -f "$tmp" "$enc_tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  chmod 600 "$enc_tmp" 2>/dev/null || true
+
+  if ! mv -f "$enc_tmp" "$ART_ENC" 2>/dev/null || [ ! -s "$ART_ENC" ]; then
+    skip "could not write $ART_ENC; skipping backup (fail-open)"
+    rm -f "$enc_tmp"
+    return 0
+  fi
+  chmod 600 "$ART_ENC" 2>/dev/null || true
+  log "encrypted Gemini CLI auth -> $ART_ENC"
+
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "artifact_have=1" >> "$GITHUB_OUTPUT"
+  fi
+  mkdir -p "$CACHE_DIR" 2>/dev/null || true
+  local cache_tmp="$CACHE_ENC.tmp.$$"
+  if cp "$ART_ENC" "$cache_tmp" 2>/dev/null && [ -s "$cache_tmp" ]; then
+    chmod 600 "$cache_tmp" 2>/dev/null || true
+    if mv -f "$cache_tmp" "$CACHE_ENC" 2>/dev/null; then
+      chmod 600 "$CACHE_ENC" 2>/dev/null || true
+      if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        echo "cache_have=1" >> "$GITHUB_OUTPUT"
+      fi
+    else
+      rm -f "$cache_tmp"
+      skip "cache-path move failed; artifact backup still uploaded (fail-open)"
+    fi
+  else
+    rm -f "$cache_tmp"
+    skip "cache-path copy failed; artifact backup still uploaded (fail-open)"
+  fi
+  return 0
+}
+
+try_restore() {
+  local enc="$1" tmp
+  [ -s "$enc" ] || return 1
+  tmp="$(mktemp /tmp/gemini-cli-auth-restore-XXXXXX.tar.gz 2>/dev/null || echo /tmp/gemini-cli-auth-restore.tar.gz)"
+  rm -f "$tmp"
+  if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN \
+      -in "$enc" -out "$tmp" 2>/dev/null || [ ! -s "$tmp" ]; then
+    skip "decrypt failed (wrong token or corrupt backup); skipping candidate"
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! python3 - "$tmp" "$HOME" "$MAX_MEMBER_BYTES" "$MAX_TOTAL_BYTES" <<'EOF'
+import json, os, shutil, stat, sys, tarfile, tempfile
+
+archive, home = sys.argv[1], sys.argv[2]
+max_member, max_total = int(sys.argv[3]), int(sys.argv[4])
+
+def valid_oauth_creds(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    for field in ("refresh_token", "access_token", "id_token"):
+        val = data.get(field)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+def valid_json_object(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(data, dict)
+
+allowed = {
+    ".gemini/oauth_creds.json": valid_oauth_creds,
+    ".gemini/google_accounts.json": valid_json_object,
+    ".gemini/settings.json": valid_json_object,
+}
+
+stage = tempfile.mkdtemp(prefix="gemini-cli-auth-stage-", dir="/tmp")
+try:
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+            raise ValueError("empty archive")
+        total = 0
+        validated = []
+        seen = set()
+        for m in members:
+            if m.islnk() or m.issym():
+                raise ValueError(f"unsafe link tar entry: {m.name}")
+            if not m.isfile():
+                raise ValueError(f"unsafe or non-file tar entry: {m.name}")
+            if m.name.startswith("/") or m.name.startswith("./") or ".." in m.name.split("/"):
+                raise ValueError(f"unsafe tar entry path: {m.name}")
+            validator = allowed.get(m.name)
+            if validator is None:
+                raise ValueError(f"unexpected tar entry path: {m.name}")
+            if m.size <= 0 or m.size > max_member:
+                raise ValueError(f"invalid size for tar entry: {m.name} ({m.size} bytes)")
+            total += m.size
+            if total > max_total:
+                raise ValueError("archive exceeds total size limit")
+            src = tf.extractfile(m)
+            if src is None:
+                raise ValueError(f"unreadable tar entry: {m.name}")
+            with src:
+                payload = src.read()
+            if not validator(payload):
+                raise ValueError(f"invalid payload: {m.name}")
+            stage_path = os.path.join(stage, m.name)
+            os.makedirs(os.path.dirname(stage_path), mode=0o700, exist_ok=True)
+            with open(stage_path, "wb") as dst:
+                dst.write(payload)
+            os.chmod(stage_path, stat.S_IRUSR | stat.S_IWUSR)
+            validated.append((m.name, stage_path))
+            seen.add(m.name)
+
+    if ".gemini/oauth_creds.json" not in seen:
+        raise ValueError("archive missing required .gemini/oauth_creds.json")
+
+    for name, stage_path in validated:
+        dest = os.path.join(home, name)
+        dest_dir = os.path.dirname(dest)
+        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+        fd, tmp_dest = tempfile.mkstemp(prefix=".restore-", dir=dest_dir)
+        try:
+            with os.fdopen(fd, "wb") as dst, open(stage_path, "rb") as src_f:
+                shutil.copyfileobj(src_f, dst)
+            os.chmod(tmp_dest, stat.S_IRUSR | stat.S_IWUSR)
+            os.replace(tmp_dest, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_dest)
+            except OSError:
+                pass
+            raise
+        print(f"Restored {dest}")
+except Exception as exc:
+    print(f"Invalid Gemini CLI auth archive: {exc}")
+    sys.exit(1)
+finally:
+    shutil.rmtree(stage, ignore_errors=True)
+EOF
+  then
+    skip "archive failed validation; discarding candidate"
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+  chmod 700 "$HOME/.gemini" 2>/dev/null || true
+  return 0
+}
+
+do_restore() {
+  mask_token
+  have_enc_tools || return 0
+  umask 077
+  mkdir -p "$CACHE_DIR" 2>/dev/null || true
+
+  if [ -s "$CACHE_ENC" ]; then
+    if try_restore "$CACHE_ENC"; then
+      log "restored Gemini CLI auth from cache"
+      return 0
+    fi
+    skip "cached $ENC_NAME unusable; falling back to prior-run artifact"
+    rm -f "$CACHE_ENC"
+  fi
+
+  if [ -z "${GH_TOKEN:-}" ]; then
+    log "no GH_TOKEN; skipping artifact fallback (fail-open)"
+    return 0
+  fi
+  local ids me id dl_dir
+  me="${GITHUB_RUN_ID:-}"
+  ids="$(gh run list --workflow remote-t3.yml --limit 10 --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
+  for id in $ids; do
+    [ "$id" = "$me" ] && continue
+    dl_dir="$(mktemp -d /tmp/gemini-cli-dl-XXXXXX 2>/dev/null || echo /tmp/gemini-cli-dl)"
+    if gh run download "$id" -n "$ARTIFACT_NAME" -D "$dl_dir" 2>/dev/null \
+      && [ -s "$dl_dir/$ENC_NAME" ]; then
+      chmod 600 "$dl_dir/$ENC_NAME" 2>/dev/null || true
+      if try_restore "$dl_dir/$ENC_NAME"; then
+        cp "$dl_dir/$ENC_NAME" "$CACHE_ENC" 2>/dev/null || true
+        chmod 600 "$CACHE_ENC" 2>/dev/null || true
+        log "restored Gemini CLI auth from prior run $id"
+        rm -rf "$dl_dir"
+        return 0
+      fi
+      skip "prior run $id $ARTIFACT_NAME failed validation; trying older run"
+    fi
+    rm -rf "$dl_dir"
+  done
+  log "no usable $ARTIFACT_NAME backup found; fresh Gemini CLI login will be needed (fail-open)"
+  return 0
+}
+
+case "$MODE" in
+  backup) do_backup; RC=$? ;;
+  restore) do_restore; RC=0 ;;
+  *)
+    echo "usage: $0 {backup|restore}" >&2
+    exit 2
+    ;;
+esac
+exit "$RC"
