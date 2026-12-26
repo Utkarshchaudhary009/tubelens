@@ -205,6 +205,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.PAT }}
       GITHUB_TOKEN: ${{ secrets.PAT }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
       KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
       MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
@@ -831,6 +832,16 @@ jobs:
           fi
           echo "::add-mask::$Z_AI_API_KEY"
           echo "Z_AI_API_KEY is present and masked; t3 serve will inherit it. Value not printed."
+
+      - name: Check OpenCode key for remote agents (fail-open)
+        run: |
+          set -uo pipefail
+          if [ -z "${OPENCODE_API_KEY:-}" ]; then
+            echo "OPENCODE_API_KEY is not set; remote opencode agents will be unauthenticated. Continuing (fail-open)."
+            exit 0
+          fi
+          echo "::add-mask::$OPENCODE_API_KEY"
+          echo "OPENCODE_API_KEY is present and masked; t3 serve will inherit it. Value not printed."
 
       # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
       # which makes T3's preview browser fail (usernsRestricted /
