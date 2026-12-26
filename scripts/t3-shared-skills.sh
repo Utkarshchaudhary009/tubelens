@@ -11,6 +11,8 @@
 #                    ~/.gemini/antigravity-cli/skills  -> ~/.agents/skills
 #                    ~/.t3/userdata/providers/antigravity/*/config/skills
 #                                                      -> ~/.agents/skills
+#   Qoder:           ~/.qoder/skills                   -> ~/.agents/skills
+#                    (Qoder also scans ~/.agents/skills natively)
 #
 # Persistence:
 #   remote-t3 runs `t3-shared-skills.sh link` after restoring backups (before
@@ -128,7 +130,10 @@ if os.path.isdir(agy_root) and not os.path.islink(agy_root):
             continue
         ensure_dir_symlink(os.path.join(prof, "config", "skills"), canonical, f"antigravity:{name[:8]}")
 
-# 4. Codex (~/.codex/skills/<skill> -> ~/.agents/skills/<skill>, preserving .system/)
+# 4. Qoder (~/.qoder/skills -> ~/.agents/skills; Qoder also scans ~/.agents/skills natively)
+ensure_dir_symlink(os.path.join(home, ".qoder", "skills"), canonical, "qoder")
+
+# 5. Codex (~/.codex/skills/<skill> -> ~/.agents/skills/<skill>, preserving .system/)
 codex_skills = os.path.join(home, ".codex", "skills")
 os.makedirs(codex_skills, mode=0o700, exist_ok=True)
 canonical_real = os.path.realpath(canonical)

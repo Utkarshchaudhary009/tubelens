@@ -175,6 +175,8 @@ for pat in token_patterns:
             entries[rel] = raw
         valid_tokens.add(rel)
 
+authenticated_acp_dirs = set()
+missing_acp_dirs = []
 for prov_dir in sorted(glob.glob(os.path.join(home, ".t3/userdata/providers/antigravity/*"))):
     acp_dir = os.path.join(prov_dir, "antigravity-acp")
     if not os.path.isdir(acp_dir) or os.path.islink(acp_dir):
@@ -186,9 +188,22 @@ for prov_dir in sorted(glob.glob(os.path.join(home, ".t3/userdata/providers/anti
         rel in (f"{prov_rel}/antigravity-oauth-token", f"{prov_rel}/jetski-standalone-oauth-token")
         for rel in valid_tokens
     )
-    if not has_acp_token:
+    if has_acp_token:
+        authenticated_acp_dirs.add(prov_rel)
+    else:
+        missing_acp_dirs.append((acp_dir, prov_rel))
+
+# Multi-account safety: if at least one ACP OAuth provider is signed in,
+# warn and skip newly added / signed-out provider dirs instead of aborting
+# backup for all accounts. Still abort when NO ACP provider has a valid token
+# (single-account loss) or if any existing token file was invalid (above).
+if missing_acp_dirs and not authenticated_acp_dirs:
+    for acp_dir, _ in missing_acp_dirs:
         print(f"Missing valid ACP OAuth token in {acp_dir}; aborting save to preserve prior backup.")
-        sys.exit(2)
+    sys.exit(2)
+skipped_acp_prefixes = tuple(f"{prov_rel}/" for _, prov_rel in missing_acp_dirs)
+for acp_dir, _ in missing_acp_dirs:
+    print(f"warning: skipping unauthenticated ACP dir {acp_dir} (keeping {len(authenticated_acp_dirs)} signed-in account(s)).")
 
 if not valid_tokens:
     print("No valid Antigravity OAuth token found; skipping backup (preserving prior cache/artifact).")
@@ -198,6 +213,9 @@ for pat in aux_patterns:
     for full in sorted(glob.glob(os.path.join(home, pat))):
         if not safe_regular_file(full):
             continue
+        rel = os.path.relpath(full, home).replace(os.sep, "/")
+        if skipped_acp_prefixes and rel.startswith(skipped_acp_prefixes):
+            continue
         try:
             with open(full, "rb") as f:
                 raw = f.read()
@@ -205,7 +223,6 @@ for pat in aux_patterns:
             continue
         if not raw or len(raw) > max_member:
             continue
-        rel = os.path.relpath(full, home).replace(os.sep, "/")
         if rel not in entries:
             if total + len(raw) > max_total:
                 print(f"Skipping oversized aux file (total limit): {rel}")

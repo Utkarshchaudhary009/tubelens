@@ -2,10 +2,13 @@
 # t3-codex-auth.sh — carry encrypted OpenAI/Codex auth across ephemeral
 # remote-t3 runner restarts.
 #
-# Archives both direct Codex CLI auth and T3 managed Codex credentials:
+# Archives both direct Codex CLI auth and T3 managed multi-account Codex
+# credentials:
 #   - ~/.codex/auth.json (default/direct CODEX_HOME)
 #   - ~/.t3/userdata/providers/codex/<id>/shadow/auth.json (managed overlay)
 #   - ~/.t3/userdata/providers/codex/<id>/auth.json (custom provider home)
+#   - <homePath|shadowHomePath|CODEX_HOME>/auth.json for codex instances in
+#     ~/.t3/userdata/settings.json (strictly inside $HOME, no symlinks)
 #   - ~/.t3/userdata/secrets/provider-auth-<64hex>.bin (T3 ServerSecretStore
 #     entries backing codex-chatgpt and codex-chatgpt-registration; never
 #     sidecars like .sqlite/.lock or unrelated secrets)
@@ -106,6 +109,77 @@ def safe_regular_file(full):
     real = os.path.realpath(full)
     return real.startswith(home_real + os.sep)
 
+def has_symlink_component(base, rel):
+    cur = base
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+def expand_home_path(raw_path, home_abs):
+    val = raw_path.strip()
+    if not val:
+        return None
+    if val == "~":
+        return home_abs
+    if val.startswith("~/"):
+        return os.path.normpath(os.path.join(home_abs, val[2:]))
+    if val == "$HOME" or val == "${HOME}":
+        return home_abs
+    if val.startswith("$HOME/"):
+        return os.path.normpath(os.path.join(home_abs, val[6:]))
+    if val.startswith("${HOME}/"):
+        return os.path.normpath(os.path.join(home_abs, val[8:]))
+    if os.path.isabs(val):
+        return os.path.normpath(val)
+    return os.path.normpath(os.path.join(home_abs, val))
+
+def settings_codex_auth_rels(home_dir):
+    home_abs = os.path.abspath(home_dir)
+    settings_path = os.path.join(home_abs, ".t3", "userdata", "settings.json")
+    if has_symlink_component(home_abs, ".t3/userdata/settings.json") or not os.path.isfile(settings_path):
+        return []
+    try:
+        with open(settings_path, "rb") as f:
+            settings = json.loads(f.read().decode("utf-8"))
+    except Exception:
+        return []
+    instances = settings.get("providerInstances") if isinstance(settings, dict) else None
+    if not isinstance(instances, dict):
+        return []
+    rels = set()
+    for inst in instances.values():
+        if not isinstance(inst, dict) or inst.get("driver") != "codex":
+            continue
+        candidates = []
+        cfg = inst.get("config")
+        if isinstance(cfg, dict):
+            for key in ("homePath", "shadowHomePath"):
+                val = cfg.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val)
+            cfg_env = cfg.get("environment")
+            if isinstance(cfg_env, dict):
+                val = cfg_env.get("CODEX_HOME")
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val)
+        inst_env = inst.get("environment")
+        if isinstance(inst_env, dict):
+            val = inst_env.get("CODEX_HOME")
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+        for cand in candidates:
+            resolved = expand_home_path(cand, home_abs)
+            if not resolved or not resolved.startswith(home_abs + os.sep):
+                continue
+            rel = os.path.relpath(os.path.join(resolved, "auth.json"), home_abs).replace(os.sep, "/")
+            parts = rel.split("/")
+            if not rel or rel.startswith("/") or ".." in parts or len(parts) < 2:
+                continue
+            rels.add(rel)
+    return sorted(rels)
+
 def has_text(obj):
     if isinstance(obj, str):
         return bool(obj.strip())
@@ -115,43 +189,58 @@ def has_text(obj):
         return any(has_text(v) for v in obj)
     return False
 
-def valid_codex_auth(raw):
+def classify_codex_auth(raw):
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception:
-        return False
+        return "corrupt"
     if not isinstance(data, dict):
-        return False
+        return "corrupt"
     key = data.get("OPENAI_API_KEY")
     if isinstance(key, str) and key.strip():
-        return True
+        return "valid"
     tokens = data.get("tokens")
     if isinstance(tokens, dict):
         for field in ("refresh_token", "access_token", "id_token"):
             val = tokens.get(field)
             if isinstance(val, str) and val.strip():
-                return True
-    return False
+                return "valid"
+    return "signed_out"
 
 def valid_provider_auth(raw):
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception:
-        return False
+        return None
     if not isinstance(data, dict):
-        return False
+        return None
     if has_text(data):
-        return True
-    return any(k in data for k in ("activeClientId", "sessions", "profiles", "lastClientId"))
+        return "live"
+    if any(k in data for k in ("activeClientId", "sessions", "profiles", "lastClientId")):
+        return "empty_shell"
+    return None
 
 entries = {}
 total = 0
+live_credentials = 0
+signed_out_files = []
 
-def read_and_stage(full, rel, validator):
-    global total
-    if not os.path.exists(full):
+def stage_entry(rel, raw, is_live):
+    global total, live_credentials
+    if rel in entries:
         return
-    if not safe_regular_file(full):
+    total += len(raw)
+    if total > max_total:
+        print("Codex auth archive exceeds total size limit; aborting save.")
+        sys.exit(2)
+    entries[rel] = raw
+    if is_live:
+        live_credentials += 1
+
+def read_codex_auth(full, rel):
+    if not os.path.exists(full) and not os.path.islink(full):
+        return
+    if has_symlink_component(os.path.abspath(home), rel) or not safe_regular_file(full):
         print(f"Unsafe Codex auth path: {full}; aborting save to preserve prior backup.")
         sys.exit(2)
     try:
@@ -160,20 +249,53 @@ def read_and_stage(full, rel, validator):
     except OSError:
         print(f"Unreadable Codex auth file: {full}; aborting save to preserve prior backup.")
         sys.exit(2)
-    if not raw or len(raw) > max_member or not validator(raw):
+    if not raw or len(raw) > max_member:
         print(f"Invalid/empty Codex auth file: {full}; aborting save to preserve prior backup.")
         sys.exit(2)
-    if rel not in entries:
-        total += len(raw)
-        if total > max_total:
-            print("Codex auth archive exceeds total size limit; aborting save.")
-            sys.exit(2)
-        entries[rel] = raw
+    state = classify_codex_auth(raw)
+    if state == "corrupt":
+        print(f"Corrupt Codex auth file: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    if state == "signed_out":
+        signed_out_files.append(full)
+        return
+    stage_entry(rel, raw, True)
 
+def read_provider_auth(full, rel):
+    if not os.path.exists(full) and not os.path.islink(full):
+        return
+    if not safe_regular_file(full):
+        print(f"Unsafe Codex provider auth path: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    try:
+        with open(full, "rb") as f:
+            raw = f.read()
+    except OSError:
+        print(f"Unreadable Codex provider auth file: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    if not raw or len(raw) > max_member:
+        print(f"Invalid/empty Codex provider auth file: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    state = valid_provider_auth(raw)
+    if state is None:
+        print(f"Invalid Codex provider auth file: {full}; aborting save to preserve prior backup.")
+        sys.exit(2)
+    stage_entry(rel, raw, state == "live")
+
+seen_rels = set()
 for pat in auth_patterns:
     for full in sorted(glob.glob(os.path.join(home, pat))):
         rel = os.path.relpath(full, home).replace(os.sep, "/")
-        read_and_stage(full, rel, valid_codex_auth)
+        if rel in seen_rels:
+            continue
+        seen_rels.add(rel)
+        read_codex_auth(full, rel)
+
+for rel in settings_codex_auth_rels(home):
+    if rel in seen_rels:
+        continue
+    seen_rels.add(rel)
+    read_codex_auth(os.path.join(home, rel), rel)
 
 secrets_dir = os.path.join(home, ".t3/userdata/secrets")
 if os.path.isdir(secrets_dir) and not os.path.islink(secrets_dir):
@@ -181,11 +303,18 @@ if os.path.isdir(secrets_dir) and not os.path.islink(secrets_dir):
         rel = f".t3/userdata/secrets/{name}"
         if not provider_auth_re.match(rel):
             continue
-        read_and_stage(os.path.join(secrets_dir, name), rel, valid_provider_auth)
+        read_provider_auth(os.path.join(secrets_dir, name), rel)
 
-if not entries:
+if not entries or live_credentials == 0:
+    for full in signed_out_files:
+        print(f"Signed-out Codex auth file: {full}")
     print("No valid Codex auth file found; skipping backup (preserving prior cache/artifact).")
     sys.exit(2)
+
+# Multi-account safety: keep signed-in accounts even if an extra account is
+# signed out / cleared (empty JSON dict).
+for full in signed_out_files:
+    print(f"warning: skipping signed-out Codex auth file {full} (keeping {live_credentials} signed-in credential file(s)).")
 
 with tarfile.open(archive, "w:gz") as tf:
     for rel, raw in sorted(entries.items()):
@@ -193,7 +322,7 @@ with tarfile.open(archive, "w:gz") as tf:
         ti.size = len(raw)
         ti.mode = 0o600
         tf.addfile(ti, io.BytesIO(raw))
-print(f"Packaged {len(entries)} Codex auth file(s).")
+print(f"Packaged {len(entries)} Codex auth file(s) ({live_credentials} live).")
 EOF
 
   if [ "$rc" -ne 0 ]; then
@@ -307,15 +436,89 @@ def valid_provider_auth(raw):
         return True
     return any(k in data for k in ("activeClientId", "sessions", "profiles", "lastClientId"))
 
+def has_symlink_component(base, rel):
+    cur = base
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+def expand_home_path(raw_path, home_abs):
+    val = raw_path.strip()
+    if not val:
+        return None
+    if val == "~":
+        return home_abs
+    if val.startswith("~/"):
+        return os.path.normpath(os.path.join(home_abs, val[2:]))
+    if val == "$HOME" or val == "${HOME}":
+        return home_abs
+    if val.startswith("$HOME/"):
+        return os.path.normpath(os.path.join(home_abs, val[6:]))
+    if val.startswith("${HOME}/"):
+        return os.path.normpath(os.path.join(home_abs, val[8:]))
+    if os.path.isabs(val):
+        return os.path.normpath(val)
+    return os.path.normpath(os.path.join(home_abs, val))
+
+def settings_codex_auth_rels(home_dir):
+    home_abs = os.path.abspath(home_dir)
+    settings_path = os.path.join(home_abs, ".t3", "userdata", "settings.json")
+    if has_symlink_component(home_abs, ".t3/userdata/settings.json") or not os.path.isfile(settings_path):
+        return set()
+    try:
+        with open(settings_path, "rb") as f:
+            settings = json.loads(f.read().decode("utf-8"))
+    except Exception:
+        return set()
+    instances = settings.get("providerInstances") if isinstance(settings, dict) else None
+    if not isinstance(instances, dict):
+        return set()
+    rels = set()
+    for inst in instances.values():
+        if not isinstance(inst, dict) or inst.get("driver") != "codex":
+            continue
+        candidates = []
+        cfg = inst.get("config")
+        if isinstance(cfg, dict):
+            for key in ("homePath", "shadowHomePath"):
+                val = cfg.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val)
+            cfg_env = cfg.get("environment")
+            if isinstance(cfg_env, dict):
+                val = cfg_env.get("CODEX_HOME")
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val)
+        inst_env = inst.get("environment")
+        if isinstance(inst_env, dict):
+            val = inst_env.get("CODEX_HOME")
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+        for cand in candidates:
+            resolved = expand_home_path(cand, home_abs)
+            if not resolved or not resolved.startswith(home_abs + os.sep):
+                continue
+            rel = os.path.relpath(os.path.join(resolved, "auth.json"), home_abs).replace(os.sep, "/")
+            parts = rel.split("/")
+            if not rel or rel.startswith("/") or ".." in parts or len(parts) < 2:
+                continue
+            rels.add(rel)
+    return rels
+
+custom_codex_rels = settings_codex_auth_rels(home)
+
 def classify(name):
     if name.startswith("/") or name.startswith("./") or ".." in name.split("/"):
         return None
-    if any(r.match(name) for r in codex_auth_res):
+    if any(r.match(name) for r in codex_auth_res) or name in custom_codex_rels:
         return "codex"
     if provider_auth_re.match(name):
         return "provider"
     return None
 
+home_abs = os.path.abspath(home)
 stage = tempfile.mkdtemp(prefix="codex-auth-stage-", dir="/tmp")
 try:
     with tarfile.open(archive, "r:gz") as tf:
@@ -332,6 +535,8 @@ try:
             kind = classify(m.name)
             if kind is None:
                 raise ValueError(f"unexpected tar entry path: {m.name}")
+            if has_symlink_component(home_abs, m.name):
+                raise ValueError(f"symlink destination path refused: {m.name}")
             if m.size <= 0 or m.size > max_member:
                 raise ValueError(f"invalid size for tar entry: {m.name} ({m.size} bytes)")
             total += m.size

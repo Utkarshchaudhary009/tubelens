@@ -66,11 +66,19 @@
 # antigravity-auth.tar.enc in the private antigravity-auth-enc artifact (1d)
 # AND t3-antigravity-<run_number>-<attempt> cache (restore-key prefix
 # t3-antigravity-).
-# Codex (OpenAI) auth (~/.codex/auth.json, managed shadow auth.json, and
+# Codex (OpenAI) auth (~/.codex/auth.json, managed shadow auth.json, custom
+# homePath/shadowHomePath/CODEX_HOME auth.json from settings.json, and
 # ~/.t3/userdata/secrets/provider-auth-<64hex>.bin) is similarly archived and
 # encrypted by scripts/t3-codex-auth.sh with TUNNEL_UPDATE_TOKEN ->
 # codex-auth.tar.enc in the private codex-auth-enc artifact (1d) AND
 # t3-codex-<run_number>-<attempt> cache (restore-key prefix t3-codex-).
+# Qoder auth (~/.qoder/.auth/{machine_id,user*}, settings.json, state.json,
+# mcp-oauth-tokens.json) is archived and encrypted by
+# scripts/t3-qoder-auth.sh with TUNNEL_UPDATE_TOKEN -> qoder-auth.tar.enc in
+# the private qoder-auth-enc artifact (1d) AND
+# t3-qoder-<run_number>-<attempt> cache (restore-key prefix t3-qoder-).
+# machine_id + user* are paired together because qodercli encrypts user* with
+# machine_id[:16].
 #
 # GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
 # AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
@@ -160,8 +168,8 @@
 #
 # ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
 # doubles as the openssl passphrase for *.sqlite.enc, antigravity-auth.tar.enc,
-# codex-auth.tar.enc, global-opencode.tar.enc, and browser-profiles.tar.enc (no
-# second secret to manage). Rotating
+# codex-auth.tar.enc, qoder-auth.tar.enc, global-opencode.tar.enc, and
+# browser-profiles.tar.enc (no second secret to manage). Rotating
 # TUNNEL_UPDATE_TOKEN invalidates older *.enc backups (decrypt just
 # fails fail-open -> fresh identity / re-login), which is safe. Short-lived
 # pairing tokens (~5min) are still re-minted fresh every run and are never
@@ -462,6 +470,31 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-codex-auth.sh" restore
+
+      # Best-effort restore of the previous run's encrypted Qoder auth backup
+      # via cache (exact key t3-qoder-<run>-<attempt> misses; the t3-qoder-
+      # prefix matches the newest prior attempt/run). Fail-open: a miss or
+      # corrupt cache entry falls through to the prior-run artifact download
+      # below. Only qoder-auth.tar.enc ever enters cache — never plaintext.
+      - name: Restore encrypted qoder auth (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.qoder-restore/qoder-auth.tar.enc
+          key: t3-qoder-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: |
+            t3-qoder-
+
+      # Decrypt + allowlist-validate qoder-auth.tar.enc (passphrase =
+      # TUNNEL_UPDATE_TOKEN) back to ~/.qoder BEFORE `t3 serve` (cache first,
+      # prior-run qoder-auth-enc artifact fallback). Enforces the complete
+      # machine_id + user* pair and atomic per-file install (0600); fail-open.
+      - name: Restore encrypted qoder auth
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-qoder-auth.sh" restore
 
       # Best-effort restore of the previous run's encrypted global OpenCode
       # config (AGENTS.md / CLAUDE.md / skills / agents / commands) via cache
@@ -1251,7 +1284,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1607,6 +1640,36 @@ jobs:
         with:
           path: ${{ github.workspace }}/.codex-restore/codex-auth.tar.enc
           key: t3-codex-${{ github.run_number }}-${{ github.run_attempt }}
+
+      # Snapshot Qoder auth (~/.qoder/.auth/{machine_id,user*}, settings.json,
+      # state.json, mcp-oauth-tokens.json) into qoder-auth.tar.enc encrypted
+      # with TUNNEL_UPDATE_TOKEN via scripts/t3-qoder-auth.sh. Requires both
+      # machine_id and user* so the WASM credential store decrypts cleanly on
+      # fresh runners. Fail-open; never overwrites a prior backup on
+      # missing/incomplete/invalid auth files.
+      - name: Save encrypted qoder auth
+        id: qoder_auth_enc
+        if: always()
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-qoder-auth.sh" backup
+
+      - name: Upload encrypted qoder auth (private)
+        if: always() && steps.qoder_auth_enc.outputs.artifact_have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qoder-auth-enc
+          path: qoder-auth.tar.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted qoder auth to cache
+        if: always() && steps.qoder_auth_enc.outputs.cache_have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.qoder-restore/qoder-auth.tar.enc
+          key: t3-qoder-${{ github.run_number }}-${{ github.run_attempt }}
 
       # Snapshot the GLOBAL OpenCode config (~/.config/opencode AGENTS.md,
       # CLAUDE.md, skills/, agents/, commands/, opencode.json(c)) so user edits
