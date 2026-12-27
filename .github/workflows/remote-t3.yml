@@ -80,6 +80,13 @@
 # machine_id + user* are paired together because qodercli encrypts user* with
 # machine_id[:16].
 #
+# T3 issue tracker tokens (~/.t3/userdata/secrets/issue-tracker-*-token.bin,
+# e.g. Linear) and authenticated ACP auth caches
+# (~/.t3/caches/acp-auth-<64hex>.json with authenticated:true) are archived and
+# encrypted by scripts/t3-t3code-auth.sh with TUNNEL_UPDATE_TOKEN ->
+# t3code-auth.tar.enc in the private t3code-auth-enc artifact (1d) AND
+# t3-t3code-<run_number>-<attempt> cache (restore-key prefix t3-t3code-).
+#
 # GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
 # AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
 # outside the checkout, so scripts/t3-global-opencode.sh archives the
@@ -168,7 +175,8 @@
 #
 # ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
 # doubles as the openssl passphrase for *.sqlite.enc, antigravity-auth.tar.enc,
-# codex-auth.tar.enc, qoder-auth.tar.enc, global-opencode.tar.enc, and
+# codex-auth.tar.enc, qoder-auth.tar.enc, t3code-auth.tar.enc,
+# global-opencode.tar.enc, and
 # browser-profiles.tar.enc (no second secret to manage). Rotating
 # TUNNEL_UPDATE_TOKEN invalidates older *.enc backups (decrypt just
 # fails fail-open -> fresh identity / re-login), which is safe. Short-lived
@@ -495,6 +503,25 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-qoder-auth.sh" restore
+
+      # Best-effort restore of encrypted T3 Code issue tracker tokens (e.g.
+      # Linear) and authenticated ACP auth caches. Fail-open: only
+      # t3code-auth.tar.enc ever enters cache — never plaintext.
+      - name: Restore encrypted t3code issue tracker and ACP auth (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.t3code-restore/t3code-auth.tar.enc
+          key: t3-t3code-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: |
+            t3-t3code-
+
+      - name: Restore encrypted t3code issue tracker and ACP auth
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-t3code-auth.sh" restore
 
       # Best-effort restore of the previous run's encrypted global OpenCode
       # config (AGENTS.md / CLAUDE.md / skills / agents / commands) via cache
@@ -1284,7 +1311,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1670,6 +1697,34 @@ jobs:
         with:
           path: ${{ github.workspace }}/.qoder-restore/qoder-auth.tar.enc
           key: t3-qoder-${{ github.run_number }}-${{ github.run_attempt }}
+
+      # Snapshot T3 Code issue tracker tokens (e.g. Linear) and authenticated
+      # ACP auth caches into t3code-auth.tar.enc encrypted with
+      # TUNNEL_UPDATE_TOKEN via scripts/t3-t3code-auth.sh. Fail-open; never
+      # overwrites a prior backup when nothing valid is present.
+      - name: Save encrypted t3code issue tracker and ACP auth
+        id: t3code_auth_enc
+        if: always()
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-t3code-auth.sh" backup
+
+      - name: Upload encrypted t3code issue tracker and ACP auth (private)
+        if: always() && steps.t3code_auth_enc.outputs.artifact_have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3code-auth-enc
+          path: t3code-auth.tar.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted t3code issue tracker and ACP auth to cache
+        if: always() && steps.t3code_auth_enc.outputs.cache_have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.t3code-restore/t3code-auth.tar.enc
+          key: t3-t3code-${{ github.run_number }}-${{ github.run_attempt }}
 
       # Snapshot the GLOBAL OpenCode config (~/.config/opencode AGENTS.md,
       # CLAUDE.md, skills/, agents/, commands/, opencode.json(c)) so user edits
