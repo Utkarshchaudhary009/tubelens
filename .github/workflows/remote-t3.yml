@@ -87,6 +87,12 @@
 # t3code-auth.tar.enc in the private t3code-auth-enc artifact (1d) AND
 # t3-t3code-<run_number>-<attempt> cache (restore-key prefix t3-t3code-).
 #
+# T3 SPEECH / TRANSCRIPTION MODELS: T3 downloads local STT weights into
+# ~/.t3/userdata/speech/models/ (~699 MB). Rather than consuming another ~0.7 GB
+# of the 10 GB Actions cache quota, the workflow pre-seeds the pinned
+# Parakeet Unified EN 0.6B + Silero VAD v6.2 GGUFs directly from HuggingFace
+# (~9s, SHA256-verified, atomic .part -> mv, fail-open) before `t3 serve`.
+#
 # GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
 # AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
 # outside the checkout, so scripts/t3-global-opencode.sh archives the
@@ -863,6 +869,47 @@ jobs:
           else
             echo "::warning::t3 browser setup failed; T3 preview browser may stay sandbox-blocked (fail-open)."
           fi
+          exit 0
+
+      # Pre-seed T3 Code local speech/transcription models (~699 MB) directly
+      # from pinned HuggingFace revisions with SHA256 verification instead of
+      # spending GitHub Actions cache quota (already ~7.8/10 GB). Atomic
+      # .part -> mv so partial downloads are never kept; fail-open.
+      - name: Ensure T3 speech/transcription models
+        continue-on-error: true
+        run: |
+          MODELS_DIR="$HOME/.t3/userdata/speech/models"
+          mkdir -p "$MODELS_DIR"
+          chmod 755 "$HOME/.t3/userdata/speech" "$MODELS_DIR" 2>/dev/null || true
+
+          fetch_model() {
+            local file="$1" url="$2" sha="$3"
+            local dest="$MODELS_DIR/$file"
+            local tmp="$dest.part.$$"
+            if [ -s "$dest" ] && printf '%s  %s\n' "$sha" "$dest" | sha256sum -c --status 2>/dev/null; then
+              echo "Speech model already verified: $file"
+              return 0
+            fi
+            rm -f "$tmp"
+            if curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o "$tmp" "$url" \
+              && printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c --status; then
+              chmod 600 "$tmp"
+              mv -f "$tmp" "$dest"
+              echo "Downloaded and verified speech model: $file"
+            else
+              rm -f "$tmp"
+              echo "::warning::Failed to download or verify speech model $file (fail-open)."
+            fi
+          }
+
+          fetch_model \
+            "silero-vad-v6.2-F32.gguf" \
+            "https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/97bbd75179f535e4708bccdf61e9278b8b60dfc7/silero-vad-v6.2-F32.gguf" \
+            "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6"
+          fetch_model \
+            "parakeet-unified-en-0.6b-Q8_0.gguf" \
+            "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf" \
+            "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"
           exit 0
 
       - name: Start t3 serve (port 3773)
