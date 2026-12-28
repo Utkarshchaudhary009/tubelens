@@ -3,8 +3,8 @@
 # `agent-browser` + Chrome-for-Testing, and a Cloudflare quick tunnel — without
 # touching remote-t3.yml's statev2.sqlite, caches, or handoff_guard.
 #
-# Reach it via https://tubelens-neon.vercel.app/dev/t3?device=worker (or the
-# `t3-worker-url` artifact). Agents on the primary runner can also link it via:
+# Reach it via https://tubelens-neon.vercel.app/dev/t3?device=worker (no
+# pairing URL artifact is uploaded). Agents on the primary runner can also link it via:
 #   t3 environment link <worker-tunnel-url> --pairing-code <code>
 name: remote-t3-worker
 
@@ -22,7 +22,7 @@ on:
         default: "120"
         type: string
       publish_slot:
-        description: "Publish pairing URL to /dev/t3?device=worker or keep artifact-only"
+        description: "Publish pairing URL to /dev/t3?device=worker or skip publishing (none)"
         required: false
         default: "t3-worker"
         type: choice
@@ -242,12 +242,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            echo "TUNNEL_UPDATE_TOKEN not set; skipping slot publish (artifact remains available)."
+            echo "TUNNEL_UPDATE_TOKEN not set; skipping slot publish (pairing URL is not uploaded as an artifact)."
+            rm -f "$GITHUB_WORKSPACE/t3-worker-url.txt"
             exit 0
           fi
           PAIRING_PUBLIC="$(sed -n 's/^PUBLIC_PAIRING=//p' "$GITHUB_WORKSPACE/t3-worker-url.txt" | head -n 1)"
           if [ -z "$PAIRING_PUBLIC" ]; then
             echo "::warning::No PUBLIC_PAIRING found in t3-worker-url.txt; skipping publish."
+            rm -f "$GITHUB_WORKSPACE/t3-worker-url.txt"
             exit 0
           fi
           RESP="$(mktemp)"
@@ -257,15 +259,11 @@ jobs:
             -H "Content-Type: application/json" \
             -d "$BODY")" || true
           echo "WORKER_PUBLISH http_code=$HTTP_CODE"
-          rm -f "$RESP"
+          rm -f "$RESP" "$GITHUB_WORKSPACE/t3-worker-url.txt"
 
-      - name: Upload worker URL artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: t3-worker-url
-          path: t3-worker-url.txt
-          if-no-files-found: error
-          retention-days: 1
+      - name: Remove local worker pairing file
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/t3-worker-url.txt"
 
       - name: Keep worker alive
         env:

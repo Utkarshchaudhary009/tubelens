@@ -24,7 +24,7 @@
 #
 # Secrets (repo Settings -> Secrets and variables -> Actions):
 #   TUNNEL_UPDATE_TOKEN — bearer for POST /api/v1/tunnel-url (best-effort;
-#     the t3-url.txt artifact is the fallback). Always $TUNNEL_UPDATE_TOKEN.
+#     published to https://tubelens-neon.vercel.app/dev/t3). Always $TUNNEL_UPDATE_TOKEN.
 #     Never put BLOB_READ_WRITE_TOKEN here — publishing goes through the API.
 #   PAT — repo PAT with Actions read/write (see unit-test.yml convention)
 #     for the handoff-guard self-cancel, pre-warm dispatch, and self-chain
@@ -43,10 +43,10 @@
 #
 # Resume: the final step always saves `git diff` -> work.patch + run metadata
 # -> state.json (pairing #token= redacted; the full URL only ever lives in
-# the live POST + the 1d t3-url.txt artifact) + a safe t3-runtime.json
+# the live POST; no plaintext pairing URL artifact is uploaded) + a safe t3-runtime.json
 # {tunnel_host, environment_id, minted_at} and scrubbed ~/.t3 snapshots
 # (keys matching token/auth/secret/password/etc. removed before persisting)
-# into cache key t3-work-<run_number> AND the t3-state artifact (7d), plus
+# into encrypted cache key t3-state-enc-<run_number> AND t3-state-enc artifact (7d), plus
 # the whole ~/.t3/userdata/statev2.sqlite snapshotted via `.backup` and
 # encrypted with the tunnel bearer (TUNNEL_UPDATE_TOKEN) as the openssl
 # passphrase -> statev2.sqlite.enc in the private t3-sqlite-enc artifact
@@ -56,15 +56,16 @@
 # no longer backed up or carried forward (it is deleted on the runner so a
 # missing statev2 backup falls back to a clean identity instead of
 # re-importing a stale V1 snapshot). The next chained run RESTORES that
-# cache at job start (exact key t3-work-<prev run> via the t3-work-
-# restore-key prefix), `git apply work.patch || true`, copies the snapshots
+# encrypted cache at job start (exact key t3-state-enc-<prev run> via the
+# t3-state-enc- restore-key prefix, with a one-time legacy t3-work- fallback),
+# `git apply work.patch || true`, copies the snapshots
 # back to ~/.t3 (best-effort), restores ~/.t3/userdata/environment-id from
 # t3-runtime.json (so client-side grants keyed by environmentId, including
 # voice/dictation destinations, stay valid on persistent origins), and
 # decrypts statev2.sqlite.enc back to
 # ~/.t3/userdata/ (best-effort, before `t3 serve`) so auth_sessions and
-# data carry forward. Artifact fallback: download t3-state and `git apply
-# work.patch` by hand. NEVER persisted in plaintext: userdata/secrets/*,
+# data carry forward. Artifact fallback: download and decrypt t3-state-enc
+# and `git apply work.patch` by hand. NEVER persisted in plaintext: userdata/secrets/*,
 # *-wal/-shm, userdata/logs/. The only sqlite copies that leave the runner
 # are the encrypted statev2.sqlite.enc files (never the raw DBs).
 # Antigravity (Google) OAuth tokens + provider state + ready model/auth caches
@@ -135,7 +136,7 @@
 # runner has none of them, so T3 showed "Workspace folder missing" and
 # uncommitted work there was lost. scripts/t3-project-workspaces.sh closes the
 # gap: the save step records each extra repo's origin + a secret-excluded diff
-# in $GITHUB_WORKSPACE/.t3-projects (t3-work cache + t3-state artifact), and
+# in $GITHUB_WORKSPACE/.t3-projects (encrypted t3-state-enc cache + artifact), and
 # the restore step (before `t3 serve`) re-clones from origin, re-applies the
 # diff, and `mkdir -p`s any remaining local-only root. Fail-open.
 #
@@ -188,8 +189,8 @@
 # session and are unaffected by token expiry; only late/new pairings need a
 # fresh token, which means re-running the workflow. The keep-alive step is a
 # plain sleep loop — no re-mint, no re-POST (~23 Blob writes saved per run).
-# Any publish failure is fail-open: the tunnel stays up and the t3-url.txt
-# artifact remains the fallback.
+# Any publish failure is fail-open: the tunnel stays up without uploading pairing
+# tokens to GitHub Actions artifacts.
 #
 # STALENESS SURFACING (no silent expiry): the single publish sets the slot's
 # server-set `updatedAt`, so /dev/t3 treats a record older than ~6 min as
@@ -545,8 +546,24 @@ jobs:
       # exit before restoring state here (zero lost messages).
       - name: Prepare handoff-ready marker
         if: steps.handoff_guard.outputs.yield != '1' && steps.handoff_guard.outputs.predecessor_id != ''
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: |
-          printf 'successor=%s predecessor=%s ready_at=%s\n'             "${{ github.run_id }}"             "${{ steps.handoff_guard.outputs.predecessor_id }}"             "$(date -u +%Y-%m-%dT%H:%M:%SZ)"             > /tmp/t3-handoff-ready.txt
+          set -euo pipefail
+          umask 077
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ] || ! command -v openssl >/dev/null 2>&1; then
+            echo "::error::TUNNEL_UPDATE_TOKEN or openssl missing; refusing to upload plaintext handoff marker."
+            exit 1
+          fi
+          printf 'successor=%s predecessor=%s ready_at=%s\n' \
+            "${{ github.run_id }}" \
+            "${{ steps.handoff_guard.outputs.predecessor_id }}" \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > /tmp/t3-handoff-ready.txt
+          openssl enc -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN \
+            -in /tmp/t3-handoff-ready.txt -out /tmp/t3-handoff-ready.enc
+          rm -f /tmp/t3-handoff-ready.txt
+          chmod 600 /tmp/t3-handoff-ready.enc
 
       - name: Signal predecessor handoff-ready
         id: signal_ready
@@ -555,7 +572,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: t3-handoff-ready-${{ steps.handoff_guard.outputs.predecessor_id }}
-          path: /tmp/t3-handoff-ready.txt
+          path: /tmp/t3-handoff-ready.enc
           if-no-files-found: error
           retention-days: 1
 
@@ -610,8 +627,30 @@ jobs:
       # branch there is nothing to restore. If the helper reports that the
       # remote backup-branch deletion failed, re-run it — restore
       # recreates any surviving backup/t3code/* ref (fail-open).
-      - name: Restore prior work.patch + state.json
+      - name: Restore encrypted T3 state (cache)
         if: steps.handoff_guard.outputs.yield != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.t3-state-restore/t3-state.tar.enc
+          key: t3-state-enc-${{ github.run_number }}
+          restore-keys: |
+            t3-state-enc-
+
+      - name: Restore encrypted T3 state
+        id: t3_state_restore
+        if: steps.handoff_guard.outputs.yield != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-state-enc.sh" restore
+
+      # One-time transition fallback: read legacy plaintext t3-work-* cache
+      # only if no encrypted t3-state-enc backup exists yet. Never saves back
+      # to t3-work-* (new saves are encrypted only).
+      - name: Restore prior work.patch + state.json (legacy fallback)
+        if: steps.handoff_guard.outputs.yield != '1' && steps.t3_state_restore.outputs.restored != '1'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -940,7 +979,7 @@ jobs:
       # opencode.json(c), skills/, agents/, commands/) abort the whole
       # candidate with nothing installed. Fail-open throughout.
       - name: Restore encrypted global opencode config
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
@@ -955,7 +994,7 @@ jobs:
       # per-profile config/skills). Runs after all auth/opencode restores and
       # before `t3 serve`. Fail-open.
       - name: Link shared ~/.agents/skills across providers
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
 
@@ -980,7 +1019,7 @@ jobs:
       # traversal, absolute paths, symlinks, non-files, and oversized members;
       # installs atomically per file (0600). Fail-open throughout.
       - name: Restore encrypted browser profiles
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
@@ -1040,7 +1079,7 @@ jobs:
       # the sqlite restore and before `t3 serve`, so T3 never starts with a
       # "Workspace folder missing" project.
       - name: Restore extra project workspaces (recreate missing roots)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         env:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" restore
@@ -1215,6 +1254,7 @@ jobs:
             https://*.trycloudflare.com/pair\#token=?*) ;;
             *)
               echo "Host-swapped laptop pairing URL looks wrong (fail-open: ending publish; work is still saved and chained)."
+              rm -f "$GITHUB_WORKSPACE/t3-url.txt"
               exit 0
               ;;
           esac
@@ -1264,7 +1304,8 @@ jobs:
               || echo "vercel inspect failed; continuing to Blob POST (fail-open)."
           fi
           if [ -z "$TUNNEL_UPDATE_TOKEN" ]; then
-            echo "TUNNEL_UPDATE_TOKEN secret not set; skipping API publish (t3-url.txt artifact remains the fallback)."
+            echo "TUNNEL_UPDATE_TOKEN secret not set; skipping API publish (pairing URL is not uploaded as an artifact)."
+            rm -f "$GITHUB_WORKSPACE/t3-url.txt"
             exit 0
           fi
           publish_slot() {
@@ -1289,24 +1330,17 @@ jobs:
             echo "Published laptop pairing URL to the t3 slot of the production API"
             date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
           else
-            echo "Laptop publish failed; tunnel stays up and the t3-url.txt artifact remains the fallback (fail-open)."
+            echo "Laptop publish failed; tunnel stays up (pairing URL is not uploaded as an artifact)."
           fi
           if [ -n "$PHONE_PAIRING" ]; then
             if publish_slot "t3-phone" "$PHONE_PAIRING"; then
               echo "Published phone pairing URL to the t3-phone slot of the production API"
             else
-              echo "::warning::Phone pairing publish failed (fail-open; check t3-url artifact)."
+              echo "::warning::Phone pairing publish failed (fail-open; pairing URL is not uploaded as an artifact)."
             fi
           fi
+          rm -f "$GITHUB_WORKSPACE/t3-url.txt"
 
-      - name: Upload t3 URL (artifact fallback)
-        if: steps.handoff_guard.outputs.yield != '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: t3-url
-          path: t3-url.txt
-          if-no-files-found: error
-          retention-days: 1
       # Optional Chrome Extension CDP relay (Utkarshchaudhary009/my-browser).
       # Pinned commit SHA; zero impact when BROWSER_RELAY_TOKEN is unset (fail-open).
       - name: Start my-browser relay (optional)
@@ -1479,7 +1513,7 @@ jobs:
       # can land after the final backup (zero-lost-messages handoff) and SQLite
       # flushes its WAL cleanly. Fail-open.
       - name: Stop t3 serve cleanly before snapshot
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: |
           if [ -s /tmp/t3.pid ]; then
             T3_PID="$(cat /tmp/t3.pid 2>/dev/null || true)"
@@ -1512,14 +1546,14 @@ jobs:
 
 
       - name: Save work.patch + state.json
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: |
           git add -N . || true
           # Exclude this workflow's own machine files from the patch: they
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -1631,7 +1665,7 @@ jobs:
       # $GITHUB_WORKSPACE/.t3-projects, carried by the cache/artifact below.
       # Fail-open: never fails the job.
       - name: Save extra project workspaces
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" backup
 
       # Best-effort backup of t3 worktrees so the next chained run can
@@ -1644,7 +1678,7 @@ jobs:
       # Fail-open: no worktrees or push failures just mean the prior
       # backup state is restored — always `exit 0`, never fails the job.
       - name: Save t3 worktrees to backup branches
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: |
           for WT in ~/.t3/worktrees/tubelens/t3code-*; do
             [ -d "$WT" ] || continue
@@ -1685,33 +1719,27 @@ jobs:
           echo "Worktree backup done (fail-open)."
           exit 0
 
-      - name: Save state to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+      - name: Save encrypted T3 state
+        id: t3_state_enc
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-state-enc.sh" backup
+
+      - name: Save encrypted T3 state to cache
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.t3_state_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
-          path: |
-            work.patch
-            state.json
-            t3-runtime.json
-            server-runtime.json
-            settings.json
-            caches/opencode.json
-            .t3-projects
-          key: t3-work-${{ github.run_number }}
+          path: ${{ github.workspace }}/.t3-state-restore/t3-state.tar.enc
+          key: t3-state-enc-${{ github.run_number }}
 
-      - name: Upload t3-state
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+      - name: Upload encrypted T3 state (private)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.t3_state_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
-          name: t3-state
-          path: |
-            work.patch
-            state.json
-            t3-runtime.json
-            server-runtime.json
-            settings.json
-            caches/opencode.json
-            .t3-projects
+          name: t3-state-enc
+          path: t3-state.tar.enc
           if-no-files-found: error
           retention-days: 7
 
@@ -1726,7 +1754,7 @@ jobs:
       # -wal/-shm, or userdata/secrets/*.
       - name: Save encrypted sqlite (statev2)
         id: sqlite_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: |
@@ -1797,7 +1825,7 @@ jobs:
           fi
 
       - name: Upload encrypted sqlite (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         uses: actions/upload-artifact@v4
         with:
           name: t3-sqlite-enc
@@ -1812,7 +1840,7 @@ jobs:
       # would never hit. Runs only when the save step actually produced at
       # least one *.sqlite.enc (missing paths would fail the save).
       - name: Save encrypted sqlite to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.sqlite_enc.outputs.have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.sqlite_enc.outputs.have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
@@ -1825,14 +1853,14 @@ jobs:
       # never overwrites a prior backup with empty/invalid/missing tokens.
       - name: Save encrypted antigravity auth
         id: antigravity_auth_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-antigravity-auth.sh" backup
 
       - name: Upload encrypted antigravity auth (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.antigravity_auth_enc.outputs.artifact_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.antigravity_auth_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: antigravity-auth-enc
@@ -1841,7 +1869,7 @@ jobs:
           retention-days: 1
 
       - name: Save encrypted antigravity auth to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.antigravity_auth_enc.outputs.cache_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.antigravity_auth_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.antigravity-restore/antigravity-auth.tar.enc
@@ -1855,14 +1883,14 @@ jobs:
       # empty/invalid/missing auth files.
       - name: Save encrypted codex auth
         id: codex_auth_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-codex-auth.sh" backup
 
       - name: Upload encrypted codex auth (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.codex_auth_enc.outputs.artifact_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.codex_auth_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: codex-auth-enc
@@ -1871,7 +1899,7 @@ jobs:
           retention-days: 1
 
       - name: Save encrypted codex auth to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.codex_auth_enc.outputs.cache_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.codex_auth_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.codex-restore/codex-auth.tar.enc
@@ -1885,14 +1913,14 @@ jobs:
       # missing/incomplete/invalid auth files.
       - name: Save encrypted qoder auth
         id: qoder_auth_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-qoder-auth.sh" backup
 
       - name: Upload encrypted qoder auth (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.qoder_auth_enc.outputs.artifact_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.qoder_auth_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: qoder-auth-enc
@@ -1901,7 +1929,7 @@ jobs:
           retention-days: 1
 
       - name: Save encrypted qoder auth to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.qoder_auth_enc.outputs.cache_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.qoder_auth_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.qoder-restore/qoder-auth.tar.enc
@@ -1913,14 +1941,14 @@ jobs:
       # overwrites a prior backup when nothing valid is present.
       - name: Save encrypted t3code issue tracker and ACP auth
         id: t3code_auth_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-t3code-auth.sh" backup
 
       - name: Upload encrypted t3code issue tracker and ACP auth (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.t3code_auth_enc.outputs.artifact_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.t3code_auth_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: t3code-auth-enc
@@ -1929,7 +1957,7 @@ jobs:
           retention-days: 1
 
       - name: Save encrypted t3code issue tracker and ACP auth to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.t3code_auth_enc.outputs.cache_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.t3code_auth_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.t3code-restore/t3code-auth.tar.enc
@@ -1945,20 +1973,20 @@ jobs:
       # ~/.agents/skills before global-opencode.tar.enc archives them via
       # `find -H` through ~/.config/opencode/skills. Fail-open.
       - name: Consolidate shared ~/.agents/skills before backup
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
 
       - name: Save encrypted global opencode config
         id: global_opencode_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-global-opencode.sh" backup
 
       - name: Upload encrypted global opencode config (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.global_opencode_enc.outputs.artifact_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.global_opencode_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: global-opencode-enc
@@ -1970,7 +1998,7 @@ jobs:
       # restore-key prefix (the artifact above is only 1d). Same path the
       # restore step reads (.global-opencode-restore/global-opencode.tar.enc).
       - name: Save encrypted global opencode config to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.global_opencode_enc.outputs.cache_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.global_opencode_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.global-opencode-restore/global-opencode.tar.enc
@@ -1984,14 +2012,14 @@ jobs:
       # backup instead of overwriting it.
       - name: Save encrypted browser profiles
         id: browser_profiles_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" backup
 
       - name: Upload encrypted browser profiles (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.browser_profiles_enc.outputs.artifact_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.browser_profiles_enc.outputs.artifact_have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: browser-profiles-enc
@@ -2003,7 +2031,7 @@ jobs:
       # restore-key prefix (the artifact above is only 1d). Same path the
       # restore step reads (.browser-profiles-restore/browser-profiles.tar.enc).
       - name: Save encrypted browser profiles to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.browser_profiles_enc.outputs.cache_have == '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.browser_profiles_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
@@ -2013,7 +2041,7 @@ jobs:
       # months old). Skips when another remote-t3 run is active so we never
       # delete backups while a successor is restoring them. Fail-open.
       - name: Prune superseded T3 caches and artifacts
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
@@ -2034,13 +2062,13 @@ jobs:
       # already live/queued (normally the pre-warm at 84m already started one).
       # PAT is required: events created with GITHUB_TOKEN do not trigger workflows.
       - name: Self-chain next run
-        if: always() && steps.handoff_guard.outputs.yield != '1' && steps.wait_predecessor.outputs.aborted != '1' && steps.wait_predecessor.outcome != 'failure' && steps.wait_predecessor.outcome != 'cancelled' && steps.handoff_guard.outcome == 'success' && steps.tunnel.outcome == 'success' && steps.tunnel.outputs.host != ''
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.handoff_guard.outcome == 'success' && steps.tunnel.outcome == 'success' && steps.tunnel.outputs.host != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.PAT }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "PAT secret not set; cannot self-chain (state is still saved in cache t3-work-${{ github.run_number }} + t3-state artifact)."
+            echo "PAT secret not set; cannot self-chain (state is still saved encrypted in cache t3-state-enc-${{ github.run_number }} + t3-state-enc artifact)."
             exit 0
           fi
           ME="${{ github.run_id }}"
