@@ -1163,40 +1163,79 @@ jobs:
           if [ -n "$LOCAL_TOKEN" ]; then
             echo "::add-mask::$LOCAL_TOKEN"
           fi
-          # Single-mint policy: one pairing token per run, published once
-          # below. Prefer a long-TTL mint when `t3 pair --ttl` is supported;
-          # fall back to plain `t3 pair`, then to the serve-log URL. Every
-          # fallback is fail-open — the serve-log URL is always good enough.
-          LONG_LIVED="$(timeout 60 t3 pair --ttl 5h 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
-          if [ -z "$LONG_LIVED" ]; then
-            LONG_LIVED="$(timeout 60 t3 pair 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+          # Dual-device single-mint policy: mint two separate one-time pairing
+          # credentials once per run (laptop -> slot `t3`, phone -> slot
+          # `t3-phone`). Prefer `t3 auth pairing create --ttl 5h --base-url
+          # --json`; fall back to `t3 pair --ttl 5h`, plain `t3 pair`, and the
+          # serve-log URL (for laptop). Phone mint is fail-open.
+          mint_pair_url() {
+            local dev_label="$1"
+            local out_json="" url="" cred="" local_url=""
+            out_json="$(timeout 60 t3 auth pairing create --ttl 5h --label "$dev_label" --base-url "$TUNNEL_HOST" --json 2>/dev/null || true)"
+            if [ -n "$out_json" ]; then
+              url="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("pairUrl"); print(v if isinstance(v,str) else "")' "$out_json" 2>/dev/null || true)"
+              cred="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("credential"); print(v if isinstance(v,str) else "")' "$out_json" 2>/dev/null || true)"
+            fi
+            if [ -z "$url" ]; then
+              local_url="$(timeout 60 t3 pair --ttl 5h --label "$dev_label" 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+              [ -z "$local_url" ] && local_url="$(timeout 60 t3 pair --label "$dev_label" 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+              if [ -n "$local_url" ]; then
+                url="$(printf '%s' "$local_url" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
+                cred="$(printf '%s' "$local_url" | sed -n 's/.*#token=//p')"
+              fi
+            fi
+            [ -n "$cred" ] && echo "::add-mask::$cred" >&2
+            [ -n "$url" ] && echo "::add-mask::$url" >&2
+            printf '%s' "$url"
+          }
+
+          PAIRING_PUBLIC="$(mint_pair_url "laptop")"
+          if [ -z "$PAIRING_PUBLIC" ]; then
+            echo "Fresh laptop mint unavailable; using the t3 serve log pairing URL."
+            PAIRING_PUBLIC="$(printf '%s' "$LOCAL_PAIRING" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
           fi
-          if [ -n "$LONG_LIVED" ]; then
-            echo "Using freshly minted pairing URL (long-TTL when supported)."
-            LOCAL_PAIRING="$LONG_LIVED"
-          else
-            echo "Fresh mint unavailable; using the t3 serve log pairing URL."
-          fi
-          PAIRING_PUBLIC="$(printf '%s' "$LOCAL_PAIRING" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
           case "$PAIRING_PUBLIC" in
             https://*.trycloudflare.com/pair\#token=?*) ;;
             *)
-              echo "Host-swapped pairing URL looks wrong (fail-open: ending publish; work is still saved and chained)."
+              echo "Host-swapped laptop pairing URL looks wrong (fail-open: ending publish; work is still saved and chained)."
               exit 0
               ;;
           esac
           echo "::add-mask::$PAIRING_PUBLIC"
+
+          PHONE_PAIRING="$(mint_pair_url "phone")"
+          case "$PHONE_PAIRING" in
+            https://*.trycloudflare.com/pair\#token=?*)
+              echo "::add-mask::$PHONE_PAIRING"
+              ;;
+            *)
+              echo "::warning::Phone pairing URL mint failed; laptop URL remains live (fail-open)."
+              PHONE_PAIRING=""
+              ;;
+          esac
+
           {
             echo "PUBLIC_TUNNEL=$TUNNEL_HOST"
             echo "PUBLIC_PAIRING=$PAIRING_PUBLIC"
+            echo "PUBLIC_PAIRING_LAPTOP=$PAIRING_PUBLIC"
+            if [ -n "$PHONE_PAIRING" ]; then
+              echo "PUBLIC_PAIRING_PHONE=$PHONE_PAIRING"
+            fi
           } | tee -a "$GITHUB_WORKSPACE/t3-url.txt"
           echo "host=$TUNNEL_HOST" >> "$GITHUB_OUTPUT"
           echo "pairing=$PAIRING_PUBLIC" >> "$GITHUB_OUTPUT"
           echo "=================================================="
-          echo "Pair this session from any browser:"
+          echo "Pair this session (auto-picks laptop vs phone by device):"
           echo "  https://tubelens-neon.vercel.app/dev/t3"
-          echo "Direct pairing URL (carries the token in #fragment):"
+          echo "  Laptop: https://tubelens-neon.vercel.app/dev/t3?device=laptop"
+          echo "  Phone:  https://tubelens-neon.vercel.app/dev/t3?device=phone"
+          echo "  Worker: https://tubelens-neon.vercel.app/dev/t3?device=worker"
+          echo "Direct laptop pairing URL (carries token in #fragment):"
           echo "  $PAIRING_PUBLIC"
+          if [ -n "$PHONE_PAIRING" ]; then
+            echo "Direct phone pairing URL (carries token in #fragment):"
+            echo "  $PHONE_PAIRING"
+          fi
           echo "Bare tunnel root (manual token entry — avoid):"
           echo "  $TUNNEL_HOST"
           echo "=================================================="
@@ -1211,23 +1250,37 @@ jobs:
             echo "TUNNEL_UPDATE_TOKEN secret not set; skipping API publish (t3-url.txt artifact remains the fallback)."
             exit 0
           fi
-          RESP="$(mktemp)"
-          HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
-            -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "{\"name\": \"t3\", \"url\": \"$PAIRING_PUBLIC\", \"runId\": \"${{ github.run_id }}\"}")" || true
-          ERROR="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); e=d.get('error') or {}; print((e.get('code','')+':'+e.get('message','')) if e else 'none')" "$RESP" 2>/dev/null || echo unparseable)"
-          echo "BLOB_PUBLISH http_code=$HTTP_CODE error=$ERROR"
-          rm -f "$RESP"
-          case "$HTTP_CODE" in
-            2*)
-              echo "Published pairing URL to the t3 slot of the production API"
-              date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
-              ;;
-            *)
-              echo "Publish failed; tunnel stays up and the t3-url.txt artifact remains the fallback (fail-open)."
-              ;;
-          esac
+          publish_slot() {
+            local slot="$1"
+            local target_url="$2"
+            local resp body code err
+            resp="$(mktemp)"
+            body="$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "url": sys.argv[2], "runId": sys.argv[3]}))' "$slot" "$target_url" "${{ github.run_id }}")"
+            code="$(curl -s -o "$resp" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$body")" || true
+            err="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); e=d.get('error') or {}; print((e.get('code','')+':'+e.get('message','')) if e else 'none')" "$resp" 2>/dev/null || echo unparseable)"
+            echo "BLOB_PUBLISH slot=$slot http_code=$code error=$err"
+            rm -f "$resp"
+            case "$code" in
+              2*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          if publish_slot "t3" "$PAIRING_PUBLIC"; then
+            echo "Published laptop pairing URL to the t3 slot of the production API"
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
+          else
+            echo "Laptop publish failed; tunnel stays up and the t3-url.txt artifact remains the fallback (fail-open)."
+          fi
+          if [ -n "$PHONE_PAIRING" ]; then
+            if publish_slot "t3-phone" "$PHONE_PAIRING"; then
+              echo "Published phone pairing URL to the t3-phone slot of the production API"
+            else
+              echo "::warning::Phone pairing publish failed (fail-open; check t3-url artifact)."
+            fi
+          fi
 
       - name: Upload t3 URL (artifact fallback)
         if: steps.handoff_guard.outputs.yield != '1'
@@ -1262,6 +1315,40 @@ jobs:
           MAX_SECONDS=5400
           PREWARM_AT=5040
           START_TS="$(date +%s)"
+          PREWARM_TS=$((START_TS + PREWARM_AT))
+          EXPIRES_TS=$((START_TS + MAX_SECONDS))
+          mkdir -p "$HOME/.t3/userdata"
+          python3 - "$START_TS" "$PREWARM_TS" "$EXPIRES_TS" "$MAX_SECONDS" "$TUNNEL_HOST" "${{ github.run_id }}" "${{ github.run_number }}" "${{ steps.handoff_guard.outputs.role || 'primary' }}" <<'PY' || echo "::warning::Failed to write runner-status.json (fail-open)."
+          import json, os, sys, tempfile
+          from datetime import datetime, timezone
+          start_ts, prewarm_ts, expires_ts, max_s = map(int, sys.argv[1:5])
+          iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          payload = {
+              "role": sys.argv[8],
+              "run_id": sys.argv[6],
+              "run_number": int(sys.argv[7]) if sys.argv[7].isdigit() else None,
+              "started_epoch": start_ts,
+              "started_at": iso(start_ts),
+              "prewarm_epoch": prewarm_ts,
+              "prewarm_at": iso(prewarm_ts),
+              "expires_epoch": expires_ts,
+              "expires_at": iso(expires_ts),
+              "max_seconds": max_s,
+              "tunnel_host": sys.argv[5],
+          }
+          target = os.path.expanduser("~/.t3/userdata/runner-status.json")
+          fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".runner-status-")
+          try:
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  json.dump(payload, f, indent=2)
+                  f.write("\n")
+              os.chmod(tmp, 0o600)
+              os.replace(tmp, target)
+          except Exception:
+              if os.path.exists(tmp):
+                  os.unlink(tmp)
+              raise
+          PY
           NEXT_HEALTH=240
           NEXT_RUN_CHECK=60
           NEXT_HANDOFF_CHECK=0

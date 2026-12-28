@@ -1,0 +1,301 @@
+# On-demand extra RAM / UI-testing T3 worker runner.
+# Spins up an isolated 4 vCPU / 16 GB RAM GitHub-hosted runner with `t3 serve`,
+# `agent-browser` + Chrome-for-Testing, and a Cloudflare quick tunnel — without
+# touching remote-t3.yml's statev2.sqlite, caches, or handoff_guard.
+#
+# Reach it via https://tubelens-neon.vercel.app/dev/t3?device=worker (or the
+# `t3-worker-url` artifact). Agents on the primary runner can also link it via:
+#   t3 environment link <worker-tunnel-url> --pairing-code <code>
+name: remote-t3-worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Human-readable name for this worker environment"
+        required: false
+        default: "ui-worker"
+        type: string
+      duration_minutes:
+        description: "How long to keep the worker live (15-300 min)"
+        required: false
+        default: "120"
+        type: string
+      publish_slot:
+        description: "Publish pairing URL to /dev/t3?device=worker or keep artifact-only"
+        required: false
+        default: "t3-worker"
+        type: choice
+        options:
+          - t3-worker
+          - none
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+      KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
+      KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
+      MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install T3, cloudflared, and browser tools (parallel)
+        run: |
+          set -uo pipefail
+          mkdir -p "$HOME/.local/bin"
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          TMP="$(mktemp -d /tmp/t3-worker-install-XXXXXX)"
+
+          (
+            npm install --global t3@latest agent-browser@0.38.1
+          ) > "$TMP/npm.log" 2>&1 &
+          PID_NPM=$!
+
+          (
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+              -o "$TMP/cloudflared" \
+              && chmod +x "$TMP/cloudflared" \
+              && sudo mv "$TMP/cloudflared" /usr/local/bin/cloudflared
+          ) > "$TMP/cloudflared.log" 2>&1 &
+          PID_CF=$!
+
+          RC_NPM=0; wait "$PID_NPM" || RC_NPM=$?
+          RC_CF=0; wait "$PID_CF" || RC_CF=$?
+
+          echo "--- npm rc=$RC_NPM ---"
+          tail -n 15 "$TMP/npm.log" || true
+          echo "--- cloudflared rc=$RC_CF ---"
+          tail -n 10 "$TMP/cloudflared.log" || true
+          rm -rf "$TMP" || true
+
+          if [ "$RC_NPM" -ne 0 ] || [ "$RC_CF" -ne 0 ]; then
+            echo "::error::Worker toolchain install failed (npm=$RC_NPM cloudflared=$RC_CF)."
+            exit 1
+          fi
+
+          set -e
+          NPM_GLOBAL_BIN="$(npm prefix --global)/bin"
+          echo "$NPM_GLOBAL_BIN" >> "$GITHUB_PATH"
+          export PATH="$NPM_GLOBAL_BIN:$PATH"
+          sudo -E "$(command -v agent-browser)" install --with-deps
+          t3 --version
+          agent-browser --version
+          cloudflared --version
+
+      - name: Configure T3 browser sandbox (AppArmor userns)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if command -v t3 >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+            if sudo env "PATH=$PATH" t3 browser setup --base-dir "$HOME/.t3"; then
+              echo "Worker T3 browser sandbox configured via AppArmor profile."
+            else
+              echo "::warning::t3 browser setup failed; worker preview browser may stay sandbox-blocked (fail-open)."
+            fi
+          else
+            echo "::warning::t3 or sudo missing; skipping browser sandbox setup (fail-open)."
+          fi
+          exit 0
+
+      - name: Start isolated t3 serve + tunnel + pairing URL
+        id: launch
+        env:
+          WORKER_LABEL: ${{ inputs.label || 'ui-worker' }}
+          PUBLISH_SLOT: ${{ inputs.publish_slot || 't3-worker' }}
+        run: |
+          set -euo pipefail
+          SAFE_LABEL="$(printf '%s' "$WORKER_LABEL" | tr -cd 'A-Za-z0-9._ -' | sed -E 's/^[-[:space:]]+//' | head -c 48)"
+          [ -n "$SAFE_LABEL" ] || SAFE_LABEL="ui-worker"
+
+          nohup t3 serve --host 0.0.0.0 --port 3773 > /tmp/t3-worker.log 2>&1 &
+          WORKER_PID=$!
+          echo "$WORKER_PID" > /tmp/t3-worker.pid
+
+          READY=0
+          for i in $(seq 1 90); do
+            if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+              echo "::error::Worker t3 serve exited early during startup."
+              break
+            fi
+            if grep -q '^Pairing URL:' /tmp/t3-worker.log 2>/dev/null && curl -s -o /dev/null --max-time 5 http://127.0.0.1:3773/ 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Worker t3 serve did not become ready in time."
+            sed -E 's/(#token=)[^[:space:]]+/\1[REDACTED]/g; s/^Token: .*/Token: [REDACTED]/' /tmp/t3-worker.log | tail -n 40 || true
+            exit 1
+          fi
+
+          t3 environment name "$SAFE_LABEL" || echo "::warning::Could not set environment name (fail-open)."
+
+          nohup cloudflared tunnel --url http://localhost:3773 --no-autoupdate > /tmp/cloudflared-worker.log 2>&1 &
+          echo $! > /tmp/cloudflared-worker.pid
+
+          TUNNEL_HOST=""
+          for i in $(seq 1 45); do
+            TUNNEL_HOST="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared-worker.log | head -n 1 || true)"
+            if [ -n "$TUNNEL_HOST" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$TUNNEL_HOST" ]; then
+            echo "::error::Failed to obtain cloudflared tunnel URL for worker."
+            tail -n 40 /tmp/cloudflared-worker.log || true
+            exit 1
+          fi
+
+          PAIRING_JSON="$(timeout 60 t3 auth pairing create --ttl 5h --label "$SAFE_LABEL" --base-url "$TUNNEL_HOST" --json 2>/dev/null || true)"
+          PAIRING_PUBLIC=""
+          CREDENTIAL=""
+          if [ -n "$PAIRING_JSON" ]; then
+            PAIRING_PUBLIC="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("pairUrl"); print(v if isinstance(v,str) else "")' "$PAIRING_JSON" 2>/dev/null || true)"
+            CREDENTIAL="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("credential"); print(v if isinstance(v,str) else "")' "$PAIRING_JSON" 2>/dev/null || true)"
+          fi
+          if [ -z "$PAIRING_PUBLIC" ]; then
+            LOCAL_PAIRING="$(timeout 60 t3 pair --ttl 5h --label "$SAFE_LABEL" 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+            if [ -z "$LOCAL_PAIRING" ]; then
+              LOCAL_PAIRING="$(timeout 60 t3 pair --label "$SAFE_LABEL" 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
+            fi
+            if [ -n "$LOCAL_PAIRING" ]; then
+              PAIRING_PUBLIC="$(printf '%s' "$LOCAL_PAIRING" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
+              CREDENTIAL="$(printf '%s' "$LOCAL_PAIRING" | sed -n 's/.*#token=//p')"
+            fi
+          fi
+          case "$PAIRING_PUBLIC" in
+            https://*.trycloudflare.com/pair\#token=?*) ;;
+            *)
+              echo "::error::Failed to mint valid worker pairing URL."
+              exit 1
+              ;;
+          esac
+          echo "::add-mask::$PAIRING_PUBLIC"
+          if [ -n "$CREDENTIAL" ]; then
+            echo "::add-mask::$CREDENTIAL"
+          fi
+
+          {
+            echo "WORKER_LABEL=$SAFE_LABEL"
+            echo "PUBLIC_TUNNEL=$TUNNEL_HOST"
+            echo "PUBLIC_PAIRING=$PAIRING_PUBLIC"
+          } > "$GITHUB_WORKSPACE/t3-worker-url.txt"
+          chmod 600 "$GITHUB_WORKSPACE/t3-worker-url.txt"
+          echo "host=$TUNNEL_HOST" >> "$GITHUB_OUTPUT"
+          echo "label=$SAFE_LABEL" >> "$GITHUB_OUTPUT"
+
+          echo "=================================================="
+          echo "Worker '$SAFE_LABEL' ready (4 vCPU / 16 GB RAM):"
+          echo "  https://tubelens-neon.vercel.app/dev/t3?device=worker"
+          echo "Tunnel root: $TUNNEL_HOST"
+          echo "=================================================="
+
+          if [ "$PUBLISH_SLOT" = "t3-worker" ] && [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            RESP="$(mktemp)"
+            BODY="$(python3 -c 'import json,sys; print(json.dumps({"name": "t3-worker", "url": sys.argv[1], "runId": sys.argv[2]}))' "$PAIRING_PUBLIC" "${{ github.run_id }}")"
+            HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$BODY")" || true
+            echo "WORKER_PUBLISH http_code=$HTTP_CODE"
+            rm -f "$RESP"
+          fi
+
+      - name: Upload worker URL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-worker-url
+          path: t3-worker-url.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep worker alive
+        env:
+          DURATION_MIN: ${{ inputs.duration_minutes || '120' }}
+          TUNNEL_HOST: ${{ steps.launch.outputs.host }}
+        run: |
+          set -uo pipefail
+          case "$DURATION_MIN" in
+            ''|*[!0-9]*) DURATION_MIN=120 ;;
+          esac
+          DURATION_MIN="$((10#$DURATION_MIN))"
+          [ "$DURATION_MIN" -lt 15 ] && DURATION_MIN=15
+          [ "$DURATION_MIN" -gt 300 ] && DURATION_MIN=300
+          MAX_SECONDS=$((DURATION_MIN * 60))
+          START_TS="$(date +%s)"
+          EXPIRES_TS=$((START_TS + MAX_SECONDS))
+          mkdir -p "$HOME/.t3/userdata"
+          python3 - "$START_TS" "$EXPIRES_TS" "$MAX_SECONDS" "$TUNNEL_HOST" "${{ github.run_id }}" "${{ github.run_number }}" <<'PY'
+          import json, os, sys, tempfile
+          from datetime import datetime, timezone
+          start_ts, expires_ts, max_s = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          payload = {
+              "role": "worker",
+              "run_id": sys.argv[5],
+              "run_number": int(sys.argv[6]) if sys.argv[6].isdigit() else None,
+              "started_epoch": start_ts,
+              "started_at": iso(start_ts),
+              "prewarm_epoch": expires_ts,
+              "prewarm_at": iso(expires_ts),
+              "expires_epoch": expires_ts,
+              "expires_at": iso(expires_ts),
+              "max_seconds": max_s,
+              "tunnel_host": sys.argv[4],
+          }
+          target = os.path.expanduser("~/.t3/userdata/runner-status.json")
+          fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".runner-status-")
+          try:
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  json.dump(payload, f, indent=2)
+                  f.write("\n")
+              os.chmod(tmp, 0o600)
+              os.replace(tmp, target)
+          except Exception:
+              if os.path.exists(tmp):
+                  os.unlink(tmp)
+              raise
+          PY
+          echo "Worker live for ${DURATION_MIN}m (${MAX_SECONDS}s). Run scripts/t3-time-left.sh anytime."
+          while true; do
+            sleep 30
+            NOW="$(date +%s)"
+            ELAPSED=$((NOW - START_TS))
+            if [ "$ELAPSED" -ge "$MAX_SECONDS" ]; then
+              echo "Worker duration reached (${ELAPSED}s); shutting down."
+              break
+            fi
+            PID="$(cat /tmp/t3-worker.pid 2>/dev/null || true)"
+            if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+              echo "Worker t3 serve exited early; stopping."
+              break
+            fi
+          done
+
+      - name: Stop worker cleanly
+        if: always()
+        run: |
+          if [ -s /tmp/t3-worker.pid ]; then
+            kill -TERM "$(cat /tmp/t3-worker.pid)" 2>/dev/null || true
+          fi
+          if [ -s /tmp/cloudflared-worker.pid ]; then
+            kill -TERM "$(cat /tmp/cloudflared-worker.pid)" 2>/dev/null || true
+          fi
+          exit 0
