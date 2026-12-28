@@ -14,7 +14,8 @@
 #     Reads and validates Antigravity OAuth token JSON bytes in memory
 #     (requiring a non-empty string refresh_token, nested or flat, and a valid
 #     T3 ACP token for every OAuth provider), packages exact validated bytes
-#     plus aux state into a tar.gz, and encrypts with TUNNEL_UPDATE_TOKEN
+#     plus aux state and authenticated ready ~/.t3/caches/antigravity*.json
+#     snapshots into a tar.gz, and encrypts with TUNNEL_UPDATE_TOKEN
 #     -> $GITHUB_WORKSPACE/.antigravity-restore/antigravity-auth.tar.enc
 #     + $GITHUB_WORKSPACE/antigravity-auth.tar.enc (artifact copy).
 #     Writes artifact_have=1 / cache_have=1 to $GITHUB_OUTPUT when set.
@@ -84,7 +85,7 @@ do_backup() {
 
   rc=0
   python3 - "$HOME" "$tmp" "$MAX_MEMBER_BYTES" "$MAX_TOTAL_BYTES" <<'EOF' || rc=$?
-import glob, io, json, os, sys, tarfile
+import glob, io, json, os, re, sys, tarfile
 
 home, archive = sys.argv[1], sys.argv[2]
 max_member, max_total = int(sys.argv[3]), int(sys.argv[4])
@@ -109,6 +110,26 @@ aux_patterns = [
     ".gemini/antigravity-cli/settings.json",
     ".config/antigravity/plugin-secrets.json",
 ]
+cache_patterns = [
+    ".t3/caches/antigravity.json",
+    ".t3/caches/antigravity_*.json",
+]
+cache_re = re.compile(r"^\.t3/caches/antigravity(?:_[A-Za-z0-9_-]+)?\.json$")
+
+def valid_antigravity_cache_bytes(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("driver") != "antigravity" or data.get("status") != "ready":
+        return False
+    auth = data.get("auth")
+    if not isinstance(auth, dict) or auth.get("status") != "authenticated":
+        return False
+    models = data.get("models")
+    return isinstance(models, list) and len(models) > 0
 
 def safe_regular_file(full):
     if os.path.islink(full) or not os.path.isfile(full):
@@ -230,6 +251,30 @@ for pat in aux_patterns:
             total += len(raw)
             entries[rel] = raw
 
+for pat in cache_patterns:
+    for full in sorted(glob.glob(os.path.join(home, pat))):
+        if not safe_regular_file(full):
+            continue
+        rel = os.path.relpath(full, home).replace(os.sep, "/")
+        if not cache_re.match(rel):
+            continue
+        try:
+            with open(full, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw or len(raw) > max_member:
+            continue
+        if not valid_antigravity_cache_bytes(raw):
+            print(f"warning: skipping non-ready/unauthenticated Antigravity cache: {rel}")
+            continue
+        if rel not in entries:
+            if total + len(raw) > max_total:
+                print(f"Skipping oversized cache file (total limit): {rel}")
+                continue
+            total += len(raw)
+            entries[rel] = raw
+
 with tarfile.open(archive, "w:gz") as tf:
     for rel, raw in sorted(entries.items()):
         ti = tarfile.TarInfo(rel)
@@ -324,8 +369,27 @@ aux_patterns = [
     r"^\.gemini/antigravity-cli/settings\.json$",
     r"^\.config/antigravity/plugin-secrets\.json$",
 ]
+cache_patterns = [
+    r"^\.t3/caches/antigravity(?:_[A-Za-z0-9_-]+)?\.json$",
+]
 token_res = [re.compile(p) for p in token_patterns]
 aux_res = [re.compile(p) for p in aux_patterns]
+cache_res = [re.compile(p) for p in cache_patterns]
+
+def valid_antigravity_cache_bytes(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("driver") != "antigravity" or data.get("status") != "ready":
+        return False
+    auth = data.get("auth")
+    if not isinstance(auth, dict) or auth.get("status") != "authenticated":
+        return False
+    models = data.get("models")
+    return isinstance(models, list) and len(models) > 0
 
 def valid_oauth_token_bytes(raw):
     try:
@@ -345,6 +409,8 @@ def classify(name):
         return "token"
     if any(r.match(name) for r in aux_res):
         return "aux"
+    if any(r.match(name) for r in cache_res):
+        return "cache"
     return None
 
 stage = tempfile.mkdtemp(prefix="antigravity-stage-", dir="/tmp")
@@ -375,6 +441,8 @@ try:
                 payload = src.read()
             if kind == "token" and not valid_oauth_token_bytes(payload):
                 raise ValueError(f"invalid OAuth token payload: {m.name}")
+            if kind == "cache" and not valid_antigravity_cache_bytes(payload):
+                raise ValueError(f"invalid Antigravity cache payload: {m.name}")
             stage_path = os.path.join(stage, m.name)
             os.makedirs(os.path.dirname(stage_path), mode=0o700, exist_ok=True)
             with open(stage_path, "wb") as dst:
