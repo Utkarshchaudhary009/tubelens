@@ -1266,6 +1266,7 @@ jobs:
           NEXT_RUN_CHECK=60
           NEXT_HANDOFF_CHECK=0
           DISPATCHED_SUCCESSOR=0
+          NEXT_DISPATCH_RETRY=0
           SUCCESSOR_SEEN=0
           DEAD_COUNT=0
           echo "T3 session live; keepalive up to 90m (pre-warm handoff at 84m)."
@@ -1292,14 +1293,15 @@ jobs:
             fi
 
             # At 84 min, pre-warm the next runner if none is already active.
-            if [ -n "$PAT_TOKEN" ] && [ "$DISPATCHED_SUCCESSOR" = 0 ] && [ "$SUCCESSOR_SEEN" = 0 ] && [ "$ELAPSED" -ge "$PREWARM_AT" ]; then
-              DISPATCHED_SUCCESSOR=1
+            if [ -n "$PAT_TOKEN" ] && [ "$DISPATCHED_SUCCESSOR" = 0 ] && [ "$SUCCESSOR_SEEN" = 0 ] && [ "$ELAPSED" -ge "$PREWARM_AT" ] && [ "$ELAPSED" -ge "$NEXT_DISPATCH_RETRY" ]; then
               if GH_TOKEN="$PAT_TOKEN" gh workflow run remote-t3.yml --repo "$GITHUB_REPOSITORY" --ref main; then
                 echo "Dispatched successor runner at ${ELAPSED}s to pre-warm while staying live."
+                DISPATCHED_SUCCESSOR=1
                 SUCCESSOR_SEEN=1
                 NEXT_HANDOFF_CHECK=0
               else
-                echo "::warning::Pre-warm dispatch failed; will retry via end-of-run self-chain."
+                NEXT_DISPATCH_RETRY=$((ELAPSED + 60))
+                echo "::warning::Pre-warm dispatch failed; retrying in 60s (and via end-of-run self-chain)."
               fi
             fi
 
