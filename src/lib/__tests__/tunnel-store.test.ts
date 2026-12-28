@@ -42,6 +42,7 @@ describe("tunnel-store", () => {
     expect(tunnelRedisKey("t3-phone")).toBe("tunnel-url:t3-phone");
     expect(tunnelRedisKey("t3-worker")).toBe("tunnel-url:t3-worker");
     expect(tunnelRedisKey("afterlife")).toBe("tunnel-url:afterlife");
+    expect(tunnelRedisKey("my-browser")).toBe("tunnel-url:my-browser");
   });
 
   test("is configured by Vercel KV REST credentials", () => {

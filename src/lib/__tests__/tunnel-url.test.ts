@@ -63,7 +63,7 @@ function deps(overrides?: Partial<TunnelDeps>): TunnelDeps {
 }
 
 describe("tunnel slots", () => {
-  test("only t3, t3-phone, t3-worker, transcript, decision, afterlife, and pybook are valid", () => {
+  test("only t3, t3-phone, t3-worker, transcript, decision, afterlife, pybook, and my-browser are valid", () => {
     expect(tunnelSlotSchema.safeParse("t3").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("t3-phone").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("t3-worker").success).toBe(true);
@@ -71,6 +71,7 @@ describe("tunnel slots", () => {
     expect(tunnelSlotSchema.safeParse("decision").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("afterlife").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("pybook").success).toBe(true);
+    expect(tunnelSlotSchema.safeParse("my-browser").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("").success).toBe(false);
     expect(tunnelSlotSchema.safeParse("tts").success).toBe(false);
     expect(tunnelSlotSchema.safeParse(undefined).success).toBe(false);
@@ -84,6 +85,7 @@ describe("tunnel slots", () => {
     expect(tunnelBlobPath("decision")).toBe("tunnel-url-decision.json");
     expect(tunnelBlobPath("afterlife")).toBe("tunnel-url-afterlife.json");
     expect(tunnelBlobPath("pybook")).toBe("tunnel-url-pybook.json");
+    expect(tunnelBlobPath("my-browser")).toBe("tunnel-url-my-browser.json");
   });
 });
 
@@ -557,6 +559,10 @@ describe("resolveSlot", () => {
     expect(resolveSlot("decision")).toEqual({ ok: true, slot: "decision" });
     expect(resolveSlot("afterlife")).toEqual({ ok: true, slot: "afterlife" });
     expect(resolveSlot("pybook")).toEqual({ ok: true, slot: "pybook" });
+    expect(resolveSlot("my-browser")).toEqual({
+      ok: true,
+      slot: "my-browser",
+    });
     for (const raw of [null, undefined, "", "   "]) {
       const res = resolveSlot(raw);
       expect(res.ok).toBe(false);
