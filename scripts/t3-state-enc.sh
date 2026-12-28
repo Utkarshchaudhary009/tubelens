@@ -95,7 +95,7 @@ def safe_regular(full):
 entries = {}
 total = 0
 
-def add_file(rel):
+def add_file(rel, required=False):
     global total
     full = os.path.join(ws, rel)
     if not safe_regular(full):
@@ -104,18 +104,28 @@ def add_file(rel):
         with open(full, "rb") as f:
             raw = f.read()
     except OSError:
+        if required:
+            print(f"error: unreadable required state file {rel}; aborting backup to preserve prior complete snapshot.")
+            sys.exit(2)
         return
     if len(raw) > max_member:
-        print(f"warning: skipping oversized file {rel} ({len(raw)} bytes)")
+        if required:
+            print(f"error: required state file {rel} exceeds {max_member} bytes ({len(raw)} bytes); aborting backup to preserve prior complete snapshot.")
+            sys.exit(2)
+        print(f"warning: skipping oversized optional file {rel} ({len(raw)} bytes)")
         return
     if total + len(raw) > max_total:
-        print(f"warning: skipping file over total limit: {rel}")
+        if required:
+            print(f"error: required state file {rel} exceeds total archive limit ({total + len(raw)} > {max_total}); aborting backup to preserve prior complete snapshot.")
+            sys.exit(2)
+        print(f"warning: skipping optional file over total limit: {rel}")
         return
     total += len(raw)
     entries[rel] = raw
 
-for rel in exact_files:
-    add_file(rel)
+# Pack required patches first so optional large files (like caches/opencode.json)
+# can never crowd them out of the total archive budget.
+add_file("work.patch", required=True)
 
 proj_root = os.path.join(ws, ".t3-projects")
 if os.path.isdir(proj_root) and not os.path.islink(proj_root):
@@ -124,7 +134,11 @@ if os.path.isdir(proj_root) and not os.path.islink(proj_root):
         for fn in sorted(files):
             full = os.path.join(root, fn)
             rel = os.path.relpath(full, ws).replace(os.sep, "/")
-            add_file(rel)
+            add_file(rel, required=True)
+
+for rel in exact_files:
+    if rel != "work.patch":
+        add_file(rel, required=False)
 
 if not entries:
     print("No T3 state files found; skipping encrypted archive.")
