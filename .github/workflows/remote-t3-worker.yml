@@ -38,11 +38,6 @@ jobs:
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 330
-    env:
-      TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-      KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
-      KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
-      MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,7 +56,7 @@ jobs:
           TMP="$(mktemp -d /tmp/t3-worker-install-XXXXXX)"
 
           (
-            npm install --global t3@latest agent-browser@0.38.1
+            npm install --global t3@latest opencode-ai@latest agent-browser@0.38.1
           ) > "$TMP/npm.log" 2>&1 &
           PID_NPM=$!
 
@@ -94,6 +89,7 @@ jobs:
           export PATH="$NPM_GLOBAL_BIN:$PATH"
           sudo -E "$(command -v agent-browser)" install --with-deps
           t3 --version
+          opencode --version
           agent-browser --version
           cloudflared --version
 
@@ -116,11 +112,31 @@ jobs:
         id: launch
         env:
           WORKER_LABEL: ${{ inputs.label || 'ui-worker' }}
-          PUBLISH_SLOT: ${{ inputs.publish_slot || 't3-worker' }}
         run: |
           set -euo pipefail
           SAFE_LABEL="$(printf '%s' "$WORKER_LABEL" | tr -cd 'A-Za-z0-9._ -' | sed -E 's/^[-[:space:]]+//' | head -c 48)"
           [ -n "$SAFE_LABEL" ] || SAFE_LABEL="ui-worker"
+
+          mkdir -p "$HOME/.t3/userdata"
+          python3 - <<'PY'
+          import json, os, tempfile
+          target = os.path.expanduser("~/.t3/userdata/settings.json")
+          if not os.path.exists(target):
+              payload = {
+                  "providerInstances": {
+                      "opencode": {
+                          "driver": "opencode",
+                          "enabled": True,
+                      }
+                  }
+              }
+              fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".settings-")
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  json.dump(payload, f, indent=2)
+                  f.write("\n")
+              os.chmod(tmp, 0o600)
+              os.replace(tmp, target)
+          PY
 
           nohup t3 serve --host 0.0.0.0 --port 3773 > /tmp/t3-worker.log 2>&1 &
           WORKER_PID=$!
@@ -207,16 +223,29 @@ jobs:
           echo "Tunnel root: $TUNNEL_HOST"
           echo "=================================================="
 
-          if [ "$PUBLISH_SLOT" = "t3-worker" ] && [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            RESP="$(mktemp)"
-            BODY="$(python3 -c 'import json,sys; print(json.dumps({"name": "t3-worker", "url": sys.argv[1], "runId": sys.argv[2]}))' "$PAIRING_PUBLIC" "${{ github.run_id }}")"
-            HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
-              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "$BODY")" || true
-            echo "WORKER_PUBLISH http_code=$HTTP_CODE"
-            rm -f "$RESP"
+      - name: Publish worker pairing URL
+        if: (inputs.publish_slot || 't3-worker') == 't3-worker'
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "TUNNEL_UPDATE_TOKEN not set; skipping slot publish (artifact remains available)."
+            exit 0
           fi
+          PAIRING_PUBLIC="$(sed -n 's/^PUBLIC_PAIRING=//p' "$GITHUB_WORKSPACE/t3-worker-url.txt" | head -n 1)"
+          if [ -z "$PAIRING_PUBLIC" ]; then
+            echo "::warning::No PUBLIC_PAIRING found in t3-worker-url.txt; skipping publish."
+            exit 0
+          fi
+          RESP="$(mktemp)"
+          BODY="$(python3 -c 'import json,sys; print(json.dumps({"name": "t3-worker", "url": sys.argv[1], "runId": sys.argv[2]}))' "$PAIRING_PUBLIC" "${{ github.run_id }}")"
+          HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+            -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")" || true
+          echo "WORKER_PUBLISH http_code=$HTTP_CODE"
+          rm -f "$RESP"
 
       - name: Upload worker URL artifact
         uses: actions/upload-artifact@v4
