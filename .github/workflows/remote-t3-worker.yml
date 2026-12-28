@@ -40,9 +40,6 @@ jobs:
     timeout-minutes: 330
     env:
       TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-      KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
-      KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
-      MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,7 +58,7 @@ jobs:
           TMP="$(mktemp -d /tmp/t3-worker-install-XXXXXX)"
 
           (
-            npm install --global t3@latest agent-browser@0.38.1
+            npm install --global t3@latest opencode-ai@latest agent-browser@0.38.1
           ) > "$TMP/npm.log" 2>&1 &
           PID_NPM=$!
 
@@ -94,6 +91,7 @@ jobs:
           export PATH="$NPM_GLOBAL_BIN:$PATH"
           sudo -E "$(command -v agent-browser)" install --with-deps
           t3 --version
+          opencode --version
           agent-browser --version
           cloudflared --version
 
@@ -121,6 +119,27 @@ jobs:
           set -euo pipefail
           SAFE_LABEL="$(printf '%s' "$WORKER_LABEL" | tr -cd 'A-Za-z0-9._ -' | sed -E 's/^[-[:space:]]+//' | head -c 48)"
           [ -n "$SAFE_LABEL" ] || SAFE_LABEL="ui-worker"
+
+          mkdir -p "$HOME/.t3/userdata"
+          python3 - <<'PY'
+          import json, os, tempfile
+          target = os.path.expanduser("~/.t3/userdata/settings.json")
+          if not os.path.exists(target):
+              payload = {
+                  "providerInstances": {
+                      "opencode": {
+                          "driver": "opencode",
+                          "enabled": True,
+                      }
+                  }
+              }
+              fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".settings-")
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  json.dump(payload, f, indent=2)
+                  f.write("\n")
+              os.chmod(tmp, 0o600)
+              os.replace(tmp, target)
+          PY
 
           nohup t3 serve --host 0.0.0.0 --port 3773 > /tmp/t3-worker.log 2>&1 &
           WORKER_PID=$!
