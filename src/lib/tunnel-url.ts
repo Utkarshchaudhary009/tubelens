@@ -27,7 +27,9 @@ import { readBoundedJson } from "./validate";
  * `afterlife` = the Antra API (FastAPI) published by the afterlife-tunnel
  * workflow and fronted by the stable `/afterlife/*` redirect; `pybook` =
  * pybookapi (FastAPI) published by the pybook-tunnel workflow and fronted by
- * the stable `/pybook/*` redirect. Slots are independent blobs; concurrent
+ * the stable `/pybook/*` redirect; `my-browser` = bare `https://*.trycloudflare.com`
+ * tunnel URL (no secret) for the self-hosted Chrome Extension CDP relay
+ * (`Utkarshchaudhary009/my-browser`). Slots are independent blobs; concurrent
  * publishers to the SAME slot are last-writer-wins (runId identifies the
  * winner). */
 export const tunnelSlotSchema = z.enum([
@@ -38,6 +40,7 @@ export const tunnelSlotSchema = z.enum([
   "decision",
   "afterlife",
   "pybook",
+  "my-browser",
 ]);
 export type TunnelSlot = z.infer<typeof tunnelSlotSchema>;
 
@@ -241,7 +244,7 @@ export async function handleTunnelGet(req: NextRequest, deps: TunnelDeps) {
  * (bare GET/?name=nope must be 400, never a 200 null). */
 export function resolveSlot(
   raw: unknown,
-  hint = "Pass ?name=t3, ?name=t3-phone, ?name=t3-worker, ?name=transcript, ?name=decision, ?name=afterlife, or ?name=pybook — e.g. GET /api/v1/tunnel-url?name=t3.",
+  hint = "Pass ?name=t3, ?name=t3-phone, ?name=t3-worker, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser — e.g. GET /api/v1/tunnel-url?name=t3.",
 ):
   | { ok: true; slot: TunnelSlot }
   | {
@@ -308,7 +311,7 @@ export async function handleTunnelWrite(req: NextRequest, deps: TunnelDeps) {
       : undefined;
   const slot = resolveSlot(
     bodyName === undefined ? req.nextUrl.searchParams.get("name") : bodyName,
-    "Send {name: 't3'|'t3-phone'|'t3-worker'|'transcript'|'decision'|'afterlife'|'pybook'} in the JSON body (or as ?name=) — those are the only tunnel slots.",
+    "Send {name: 't3'|'t3-phone'|'t3-worker'|'transcript'|'decision'|'afterlife'|'pybook'|'my-browser'} in the JSON body (or as ?name=) — those are the only tunnel slots.",
   );
   if (!slot.ok) {
     return errorResponse(requestId, slot.error);

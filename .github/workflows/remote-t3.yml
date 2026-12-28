@@ -1307,6 +1307,37 @@ jobs:
           path: t3-url.txt
           if-no-files-found: error
           retention-days: 1
+      # Optional Chrome Extension CDP relay (Utkarshchaudhary009/my-browser).
+      # Pinned commit SHA; zero impact when BROWSER_RELAY_TOKEN is unset (fail-open).
+      - name: Start my-browser relay (optional)
+        if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
+        env:
+          BROWSER_RELAY_TOKEN: ${{ secrets.BROWSER_RELAY_TOKEN }}
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          MY_BROWSER_REF: a3b76e5631f15083ec515f05b48da60a5a67804a
+        run: |
+          set -uo pipefail
+          if [ -z "${BROWSER_RELAY_TOKEN:-}" ]; then
+            echo "BROWSER_RELAY_TOKEN is not set; skipping my-browser relay (fail-open)."
+            exit 0
+          fi
+          echo "::add-mask::$BROWSER_RELAY_TOKEN"
+          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
+          fi
+          mkdir -p /tmp/my-browser/relay /tmp/my-browser/scripts
+          BASE="https://raw.githubusercontent.com/Utkarshchaudhary009/my-browser/${MY_BROWSER_REF}"
+          if curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 "${BASE}/relay/browser-relay.mjs" -o /tmp/my-browser/relay/browser-relay.mjs \
+            && curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 "${BASE}/scripts/start-relay.sh" -o /tmp/my-browser/scripts/start-relay.sh; then
+            RELAY_SCRIPT=/tmp/my-browser/relay/browser-relay.mjs \
+              RELAY_STATE_DIR=/tmp/my-browser \
+              RELAY_SLOT_NAME=my-browser \
+              bash /tmp/my-browser/scripts/start-relay.sh \
+              || echo "::warning::my-browser relay failed to start (fail-open)."
+          else
+            echo "::warning::Could not fetch my-browser relay scripts (fail-open)."
+          fi
+          exit 0
       - name: Keep alive (single publish + pre-warm handoff)
         if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
         env:
@@ -1468,6 +1499,14 @@ jobs:
               fi
             fi
           fi
+          for pidfile in /tmp/my-browser/cloudflared.pid /tmp/my-browser/relay.pid; do
+            if [ -s "$pidfile" ]; then
+              MB_PID="$(cat "$pidfile" 2>/dev/null || true)"
+              if [ -n "$MB_PID" ] && kill -0 "$MB_PID" 2>/dev/null; then
+                kill -TERM "$MB_PID" 2>/dev/null || true
+              fi
+            fi
+          done
           pkill -TERM cloudflared 2>/dev/null || true
           exit 0
 
