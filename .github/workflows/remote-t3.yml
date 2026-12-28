@@ -40,6 +40,13 @@
 #     fresh runner). Fail-open: absent secret leaves the CLI installed but
 #     unauthenticated and never blocks `t3 serve`. The key is never written to
 #     cache/artifact — it is re-added from this secret each run.
+#   GOOGLE_ADC_JSON / GOOGLE_CLOUD_PROJECT / KAGGLE_API_TOKEN — optional Google
+#     ADC credentials (authorized_user JSON with Colab scope), Colab quota
+#     project, and Kaggle API token for agent GPU compute. Restored from
+#     secrets every run by scripts/t3-colab-kaggle.sh into ~/.config/gcloud,
+#     ~/.config/opencode/bin, and ~/.kaggle — never into cache/artifact.
+#     Exposes a local `colab` MCP server + `colab` CLI and `kaggle` CLI.
+#     Fail-open when absent; never blocks `t3 serve`.
 #
 # Resume: the final step always saves `git diff` -> work.patch + run metadata
 # -> state.json (pairing #token= redacted; the full URL only ever lives in
@@ -235,6 +242,9 @@ jobs:
       KILO_CODE_API_KEY: ${{ secrets.KILO_CODE_API_KEY }}
       KILO_API_KEY: ${{ secrets.KILO_API_KEY || secrets.KILO_CODE_API_KEY }}
       MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
+      GOOGLE_ADC_JSON: ${{ secrets.GOOGLE_ADC_JSON }}
+      GOOGLE_CLOUD_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
       Z_AI_API_KEY: ${{ secrets.Z_AI_API_KEY }}
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
@@ -997,6 +1007,13 @@ jobs:
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
+
+      # Restore Colab MCP/CLI (ADC) + Kaggle CLI from GitHub secrets so agents
+      # on this runner can use free Google/Kaggle GPU compute. Fail-open.
+      - name: Setup Colab and Kaggle agent compute (fail-open)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-colab-kaggle.sh"
 
       # Best-effort restore of the previous run's encrypted browser state
       # (~/.t3/userdata/server-browser/{profiles,reported-profiles.json} +
