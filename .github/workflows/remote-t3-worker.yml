@@ -97,6 +97,21 @@ jobs:
           agent-browser --version
           cloudflared --version
 
+      - name: Configure T3 browser sandbox (AppArmor userns)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if command -v t3 >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+            if sudo env "PATH=$PATH" t3 browser setup --base-dir "$HOME/.t3"; then
+              echo "Worker T3 browser sandbox configured via AppArmor profile."
+            else
+              echo "::warning::t3 browser setup failed; worker preview browser may stay sandbox-blocked (fail-open)."
+            fi
+          else
+            echo "::warning::t3 or sudo missing; skipping browser sandbox setup (fail-open)."
+          fi
+          exit 0
+
       - name: Start isolated t3 serve + tunnel + pairing URL
         id: launch
         env:

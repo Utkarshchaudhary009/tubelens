@@ -6,6 +6,7 @@ import {
   isAuthorized,
   isT3PairingUrl,
   parseStoredTunnel,
+  pickDevT3Record,
   resolveSlot,
   selectDevT3Slot,
   type TunnelDeps,
@@ -108,6 +109,93 @@ describe("selectDevT3Slot", () => {
     });
     expect(selectDevT3Slot(undefined, desktopUA)).toEqual({ slot: "t3" });
     expect(selectDevT3Slot("unknown", desktopUA)).toEqual({ slot: "t3" });
+  });
+});
+
+describe("pickDevT3Record", () => {
+  const nowMs = Date.parse("2026-12-28T10:00:00.000Z");
+  const fiveHours = 5 * 60 * 60 * 1000;
+  const freshPhone: TunnelRecord = {
+    url: `${URL}/pair#token=PHONE1`,
+    runId: "2",
+    updatedAt: "2026-12-28T09:00:00.000Z",
+  };
+  const oldPhone: TunnelRecord = {
+    url: `${URL}/pair#token=OLDPHONE`,
+    runId: "1",
+    updatedAt: "2026-12-28T01:00:00.000Z",
+  };
+  const newerStaleLaptop: TunnelRecord = {
+    url: `${URL}/pair#token=NEWLAPTOP`,
+    runId: "2",
+    updatedAt: "2026-12-28T03:00:00.000Z",
+  };
+  const freshLaptop: TunnelRecord = {
+    url: `${URL}/pair#token=LAPTOP2`,
+    runId: "2",
+    updatedAt: "2026-12-28T09:30:00.000Z",
+  };
+
+  test("prefers fresh primary over fresh fallback", () => {
+    expect(
+      pickDevT3Record(
+        "t3-phone",
+        freshPhone,
+        "t3",
+        freshLaptop,
+        nowMs,
+        fiveHours,
+      ),
+    ).toEqual({ slot: "t3-phone", record: freshPhone });
+  });
+
+  test("falls back to fresh laptop when phone is stale or invalid", () => {
+    expect(
+      pickDevT3Record(
+        "t3-phone",
+        oldPhone,
+        "t3",
+        freshLaptop,
+        nowMs,
+        fiveHours,
+      ),
+    ).toEqual({ slot: "t3", record: freshLaptop });
+    expect(
+      pickDevT3Record(
+        "t3-phone",
+        { ...freshPhone, url: "https://example.com" },
+        "t3",
+        freshLaptop,
+        nowMs,
+        fiveHours,
+      ),
+    ).toEqual({ slot: "t3", record: freshLaptop });
+  });
+
+  test("prefers newer valid fallback when both records are stale", () => {
+    expect(
+      pickDevT3Record(
+        "t3-phone",
+        oldPhone,
+        "t3",
+        newerStaleLaptop,
+        nowMs,
+        fiveHours,
+      ),
+    ).toEqual({ slot: "t3", record: newerStaleLaptop });
+  });
+
+  test("keeps primary when both are stale and primary is newer", () => {
+    expect(
+      pickDevT3Record(
+        "t3-phone",
+        newerStaleLaptop,
+        "t3",
+        oldPhone,
+        nowMs,
+        fiveHours,
+      ),
+    ).toEqual({ slot: "t3-phone", record: newerStaleLaptop });
   });
 });
 

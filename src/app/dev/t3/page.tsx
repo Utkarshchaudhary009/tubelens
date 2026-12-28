@@ -4,6 +4,7 @@ import { readTunnelPointer } from "@/lib/tunnel-pointer";
 import { isTunnelStoreConfigured } from "@/lib/tunnel-store";
 import {
   isT3PairingUrl,
+  pickDevT3Record,
   selectDevT3Slot,
   type TunnelSlot,
 } from "@/lib/tunnel-url";
@@ -21,13 +22,12 @@ import {
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-// Staleness guard: the /pair#token= fragment is one-time and expires ~5 min
-// after minting (or longer when minted with --ttl), and the workflow's single
-// publish at session start sets the slot's server-set `updatedAt`. Past this
-// age auto-pairing may have expired, so the page shows the stale warning
-// (with a manual click-through link, fail-open) instead of redirecting into a
-// dead token.
-const STALE_AFTER_MS = 6 * 60 * 1000;
+// Staleness guard: workflows mint pairing tokens with `--ttl 5h`, and the
+// workflow's single publish at session start sets the slot's server-set
+// `updatedAt`. Past this age the token has expired, so the page shows the
+// stale warning (with a manual click-through link, fail-open) instead of
+// redirecting into a dead token.
+const STALE_AFTER_MS = 5 * 60 * 60 * 1000;
 
 interface TunnelSlotPayload {
   data: { url: string; runId: string; updatedAt: string } | null;
@@ -69,16 +69,6 @@ function DeviceLinks() {
   );
 }
 
-function isFreshPairing(
-  rec: TunnelSlotPayload["data"],
-): rec is { url: string; runId: string; updatedAt: string } {
-  if (!rec?.url || !isT3PairingUrl(rec.url)) {
-    return false;
-  }
-  const ageMs = Date.now() - Date.parse(rec.updatedAt);
-  return !Number.isNaN(ageMs) && ageMs <= STALE_AFTER_MS;
-}
-
 export default async function DevT3Page({
   searchParams,
 }: {
@@ -89,12 +79,18 @@ export default async function DevT3Page({
   const choice = selectDevT3Slot(params.device, reqHeaders.get("user-agent"));
   let activeSlot: TunnelSlot = choice.slot;
   let rec = await getPairingRecord(activeSlot);
-  if (choice.fallback && !isFreshPairing(rec)) {
+  if (choice.fallback) {
     const fallbackRec = await getPairingRecord(choice.fallback);
-    if (isFreshPairing(fallbackRec) || (!rec && fallbackRec)) {
-      activeSlot = choice.fallback;
-      rec = fallbackRec;
-    }
+    const picked = pickDevT3Record(
+      choice.slot,
+      rec,
+      choice.fallback,
+      fallbackRec,
+      Date.now(),
+      STALE_AFTER_MS,
+    );
+    activeSlot = picked.slot;
+    rec = picked.record;
   }
   const workflowName =
     activeSlot === "t3-worker" ? "remote-t3-worker" : "remote-t3";

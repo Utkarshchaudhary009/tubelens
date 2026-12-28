@@ -71,6 +71,48 @@ export function selectDevT3Slot(
   return { slot: "t3" };
 }
 
+/** Decide between a primary and optional fallback T3 pairing record:
+ * 1. Fresh valid primary wins.
+ * 2. Else fresh valid fallback wins (handles failed phone publish).
+ * 3. Else if fallback is valid and newer than primary (or primary is missing/
+ *    invalid), prefer fallback so an older stopped runner never shadows a
+ *    newer one on the warning page. */
+export function pickDevT3Record(
+  primarySlot: TunnelSlot,
+  primary: TunnelRecord | null,
+  fallbackSlot: TunnelSlot,
+  fallback: TunnelRecord | null,
+  nowMs: number,
+  staleAfterMs: number,
+): { slot: TunnelSlot; record: TunnelRecord | null } {
+  const isFresh = (rec: TunnelRecord | null): boolean => {
+    if (!rec?.url || !isT3PairingUrl(rec.url)) {
+      return false;
+    }
+    const ageMs = nowMs - Date.parse(rec.updatedAt);
+    return !Number.isNaN(ageMs) && ageMs <= staleAfterMs;
+  };
+  if (isFresh(primary)) {
+    return { slot: primarySlot, record: primary };
+  }
+  if (isFresh(fallback)) {
+    return { slot: fallbackSlot, record: fallback };
+  }
+  if (fallback?.url && isT3PairingUrl(fallback.url)) {
+    const primaryValid = Boolean(primary?.url && isT3PairingUrl(primary.url));
+    const fallbackTs = Date.parse(fallback.updatedAt);
+    const primaryTs = primary ? Date.parse(primary.updatedAt) : Number.NaN;
+    if (
+      !primaryValid ||
+      (!Number.isNaN(fallbackTs) &&
+        (Number.isNaN(primaryTs) || fallbackTs > primaryTs))
+    ) {
+      return { slot: fallbackSlot, record: fallback };
+    }
+  }
+  return { slot: primarySlot, record: primary };
+}
+
 /** Blob pathname for a slot's tunnel pointer (overwritten every run). */
 export function tunnelBlobPath(slot: TunnelSlot): string {
   return `tunnel-url-${slot}.json`;
