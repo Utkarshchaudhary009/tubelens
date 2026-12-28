@@ -41,12 +41,12 @@
 #     unauthenticated and never blocks `t3 serve`. The key is never written to
 #     cache/artifact — it is re-added from this secret each run.
 #   GOOGLE_ADC_JSON / GOOGLE_CLOUD_PROJECT / KAGGLE_API_TOKEN — optional Google
-#     ADC credentials (authorized_user JSON with Colab scope), Colab quota
+#     ADC credentials (authorized_user JSON with Colab scopes), Colab quota
 #     project, and Kaggle API token for agent GPU compute. Restored from
 #     secrets every run by scripts/t3-colab-kaggle.sh into ~/.config/gcloud,
 #     ~/.config/opencode/bin, and ~/.kaggle — never into cache/artifact.
-#     Exposes a local `colab` MCP server + `colab` CLI and `kaggle` CLI.
-#     Fail-open when absent; never blocks `t3 serve`.
+#     Installs the official `google-colab-cli` (use `colab --auth=adc`) and
+#     `kaggle` CLIs; no MCP server. Fail-open when absent; never blocks `t3 serve`.
 #
 # Resume: the final step always saves `git diff` -> work.patch + run metadata
 # -> state.json (pairing #token= redacted; the full URL only ever lives in
@@ -1008,7 +1008,7 @@ jobs:
         continue-on-error: true
         run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
 
-      # Restore Colab MCP/CLI (ADC) + Kaggle CLI from GitHub secrets so agents
+      # Restore official Colab + Kaggle CLIs from GitHub secrets so agents
       # on this runner can use free Google/Kaggle GPU compute. Fail-open.
       - name: Setup Colab and Kaggle agent compute (fail-open)
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
