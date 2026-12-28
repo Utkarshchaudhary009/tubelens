@@ -38,8 +38,6 @@ jobs:
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 330
-    env:
-      TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,7 +112,6 @@ jobs:
         id: launch
         env:
           WORKER_LABEL: ${{ inputs.label || 'ui-worker' }}
-          PUBLISH_SLOT: ${{ inputs.publish_slot || 't3-worker' }}
         run: |
           set -euo pipefail
           SAFE_LABEL="$(printf '%s' "$WORKER_LABEL" | tr -cd 'A-Za-z0-9._ -' | sed -E 's/^[-[:space:]]+//' | head -c 48)"
@@ -226,16 +223,29 @@ jobs:
           echo "Tunnel root: $TUNNEL_HOST"
           echo "=================================================="
 
-          if [ "$PUBLISH_SLOT" = "t3-worker" ] && [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            RESP="$(mktemp)"
-            BODY="$(python3 -c 'import json,sys; print(json.dumps({"name": "t3-worker", "url": sys.argv[1], "runId": sys.argv[2]}))' "$PAIRING_PUBLIC" "${{ github.run_id }}")"
-            HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
-              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "$BODY")" || true
-            echo "WORKER_PUBLISH http_code=$HTTP_CODE"
-            rm -f "$RESP"
+      - name: Publish worker pairing URL
+        if: (inputs.publish_slot || 't3-worker') == 't3-worker'
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "TUNNEL_UPDATE_TOKEN not set; skipping slot publish (artifact remains available)."
+            exit 0
           fi
+          PAIRING_PUBLIC="$(sed -n 's/^PUBLIC_PAIRING=//p' "$GITHUB_WORKSPACE/t3-worker-url.txt" | head -n 1)"
+          if [ -z "$PAIRING_PUBLIC" ]; then
+            echo "::warning::No PUBLIC_PAIRING found in t3-worker-url.txt; skipping publish."
+            exit 0
+          fi
+          RESP="$(mktemp)"
+          BODY="$(python3 -c 'import json,sys; print(json.dumps({"name": "t3-worker", "url": sys.argv[1], "runId": sys.argv[2]}))' "$PAIRING_PUBLIC" "${{ github.run_id }}")"
+          HTTP_CODE="$(curl -s -o "$RESP" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
+            -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")" || true
+          echo "WORKER_PUBLISH http_code=$HTTP_CODE"
+          rm -f "$RESP"
 
       - name: Upload worker URL artifact
         uses: actions/upload-artifact@v4
