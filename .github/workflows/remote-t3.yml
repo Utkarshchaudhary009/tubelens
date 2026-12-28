@@ -1352,7 +1352,7 @@ jobs:
         env:
           BROWSER_RELAY_TOKEN: ${{ secrets.BROWSER_RELAY_TOKEN }}
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-          MY_BROWSER_REF: a3b76e5631f15083ec515f05b48da60a5a67804a
+          MY_BROWSER_REF: 122efc791d8c7b54f77bbf7dfe66d23e13ca384e
         run: |
           set -uo pipefail
           if [ -z "${BROWSER_RELAY_TOKEN:-}" ]; then
