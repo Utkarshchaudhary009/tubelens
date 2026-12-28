@@ -51,14 +51,23 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "$HOME/.local/bin"
-          export PATH="$HOME/.local/bin:$PATH"
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           TMP="$(mktemp -d /tmp/t3-worker-install-XXXXXX)"
 
           (
-            npm install --global t3@latest opencode-ai@latest agent-browser@0.38.1
+            npm install --global t3@latest agent-browser@0.38.1
           ) > "$TMP/npm.log" 2>&1 &
           PID_NPM=$!
+
+          # Install latest OpenCode CLI (v2 via official installer; npm
+          # `opencode-ai@latest` is stuck on v1.x).
+          (
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
+              https://opencode.ai/install | bash -s -- --no-modify-path
+          ) > "$TMP/opencode.log" 2>&1 &
+          PID_OC=$!
 
           (
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
@@ -70,16 +79,19 @@ jobs:
           PID_CF=$!
 
           RC_NPM=0; wait "$PID_NPM" || RC_NPM=$?
+          RC_OC=0; wait "$PID_OC" || RC_OC=$?
           RC_CF=0; wait "$PID_CF" || RC_CF=$?
 
           echo "--- npm rc=$RC_NPM ---"
           tail -n 15 "$TMP/npm.log" || true
+          echo "--- opencode rc=$RC_OC ---"
+          tail -n 15 "$TMP/opencode.log" || true
           echo "--- cloudflared rc=$RC_CF ---"
           tail -n 10 "$TMP/cloudflared.log" || true
           rm -rf "$TMP" || true
 
-          if [ "$RC_NPM" -ne 0 ] || [ "$RC_CF" -ne 0 ]; then
-            echo "::error::Worker toolchain install failed (npm=$RC_NPM cloudflared=$RC_CF)."
+          if [ "$RC_NPM" -ne 0 ] || [ "$RC_OC" -ne 0 ] || [ "$RC_CF" -ne 0 ]; then
+            echo "::error::Worker toolchain install failed (npm=$RC_NPM opencode=$RC_OC cloudflared=$RC_CF)."
             exit 1
           fi
 

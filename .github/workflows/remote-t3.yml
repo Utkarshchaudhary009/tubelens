@@ -310,14 +310,15 @@ jobs:
           MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
         run: |
           set -uo pipefail
-          export PATH="$HOME/.local/bin:$PATH"
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           TMP="$(mktemp -d /tmp/t3-cli-prewarm-XXXXXX)"
           mkdir -p "$HOME/.local/bin"
 
-          # Job 1: Core npm CLIs (t3 + opencode required; monid optional)
+          # Job 1: Core npm CLI (t3 required; monid optional)
           (
-            npm install --global t3@latest opencode-ai@latest
+            npm install --global t3@latest
             RC=$?
             if [ "$RC" -eq 0 ]; then
               npm install --global @monid-ai/cli || echo "::warning::@monid-ai/cli install failed (fail-open)."
@@ -325,6 +326,15 @@ jobs:
             exit "$RC"
           ) > "$TMP/npm.log" 2>&1 &
           PID_NPM=$!
+
+          # Job 2: Latest OpenCode CLI (v2 via official installer, required)
+          # NOTE: npm package `opencode-ai@latest` is stuck on v1.x (1.19.6);
+          # https://opencode.ai/install fetches the latest v2 release.
+          (
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
+              https://opencode.ai/install | bash -s -- --no-modify-path
+          ) > "$TMP/opencode.log" 2>&1 &
+          PID_OC=$!
 
           # Job 2: OpenAI Codex CLI (fail-open)
           (
@@ -345,12 +355,15 @@ jobs:
           PID_CF=$!
 
           RC_NPM=0; wait "$PID_NPM" || RC_NPM=$?
+          RC_OC=0; wait "$PID_OC" || RC_OC=$?
           RC_CODEX=0; wait "$PID_CODEX" || RC_CODEX=$?
           RC_AGY=0; wait "$PID_AGY" || RC_AGY=$?
           RC_CF=0; wait "$PID_CF" || RC_CF=$?
 
-          echo "--- npm (t3 + opencode + monid) rc=$RC_NPM ---"
+          echo "--- npm (t3 + monid) rc=$RC_NPM ---"
           tail -n 15 "$TMP/npm.log" || true
+          echo "--- opencode rc=$RC_OC ---"
+          tail -n 15 "$TMP/opencode.log" || true
           echo "--- codex rc=$RC_CODEX ---"
           tail -n 10 "$TMP/codex.log" || true
           echo "--- agy rc=$RC_AGY ---"
@@ -360,7 +373,11 @@ jobs:
           rm -rf "$TMP" || true
 
           if [ "$RC_NPM" -ne 0 ]; then
-            echo "::error::Core npm CLI install (t3/opencode) failed."
+            echo "::error::Core npm CLI install (t3) failed."
+            exit 1
+          fi
+          if [ "$RC_OC" -ne 0 ]; then
+            echo "::error::OpenCode CLI install failed."
             exit 1
           fi
           if [ "$RC_CF" -ne 0 ]; then
