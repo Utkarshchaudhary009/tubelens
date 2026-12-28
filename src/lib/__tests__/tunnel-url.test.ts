@@ -7,6 +7,7 @@ import {
   isT3PairingUrl,
   parseStoredTunnel,
   resolveSlot,
+  selectDevT3Slot,
   type TunnelDeps,
   type TunnelRecord,
   type TunnelSlot,
@@ -61,8 +62,10 @@ function deps(overrides?: Partial<TunnelDeps>): TunnelDeps {
 }
 
 describe("tunnel slots", () => {
-  test("only t3, transcript, decision, afterlife, and pybook are valid", () => {
+  test("only t3, t3-phone, t3-worker, transcript, decision, afterlife, and pybook are valid", () => {
     expect(tunnelSlotSchema.safeParse("t3").success).toBe(true);
+    expect(tunnelSlotSchema.safeParse("t3-phone").success).toBe(true);
+    expect(tunnelSlotSchema.safeParse("t3-worker").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("transcript").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("decision").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("afterlife").success).toBe(true);
@@ -74,10 +77,37 @@ describe("tunnel slots", () => {
 
   test("each slot maps to its own blob path", () => {
     expect(tunnelBlobPath("t3")).toBe("tunnel-url-t3.json");
+    expect(tunnelBlobPath("t3-phone")).toBe("tunnel-url-t3-phone.json");
+    expect(tunnelBlobPath("t3-worker")).toBe("tunnel-url-t3-worker.json");
     expect(tunnelBlobPath("transcript")).toBe("tunnel-url-transcript.json");
     expect(tunnelBlobPath("decision")).toBe("tunnel-url-decision.json");
     expect(tunnelBlobPath("afterlife")).toBe("tunnel-url-afterlife.json");
     expect(tunnelBlobPath("pybook")).toBe("tunnel-url-pybook.json");
+  });
+});
+
+describe("selectDevT3Slot", () => {
+  const androidUA =
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36";
+  const desktopUA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
+
+  test("explicit ?device= overrides User-Agent", () => {
+    expect(selectDevT3Slot("phone", desktopUA)).toEqual({ slot: "t3-phone" });
+    expect(selectDevT3Slot("laptop", androidUA)).toEqual({ slot: "t3" });
+    expect(selectDevT3Slot("worker", desktopUA)).toEqual({ slot: "t3-worker" });
+    expect(selectDevT3Slot(["phone", "laptop"], desktopUA)).toEqual({
+      slot: "t3-phone",
+    });
+  });
+
+  test("auto-detects mobile User-Agent with fallback to t3", () => {
+    expect(selectDevT3Slot(undefined, androidUA)).toEqual({
+      slot: "t3-phone",
+      fallback: "t3",
+    });
+    expect(selectDevT3Slot(undefined, desktopUA)).toEqual({ slot: "t3" });
+    expect(selectDevT3Slot("unknown", desktopUA)).toEqual({ slot: "t3" });
   });
 });
 
@@ -431,8 +461,10 @@ describe("isT3PairingUrl", () => {
 });
 
 describe("resolveSlot", () => {
-  test("maps t3/transcript/decision/afterlife/pybook, rejects missing/unknown (no default)", () => {
+  test("maps all named slots, rejects missing/unknown (no default)", () => {
     expect(resolveSlot("t3")).toEqual({ ok: true, slot: "t3" });
+    expect(resolveSlot("t3-phone")).toEqual({ ok: true, slot: "t3-phone" });
+    expect(resolveSlot("t3-worker")).toEqual({ ok: true, slot: "t3-worker" });
     expect(resolveSlot("transcript")).toEqual({ ok: true, slot: "transcript" });
     expect(resolveSlot("decision")).toEqual({ ok: true, slot: "decision" });
     expect(resolveSlot("afterlife")).toEqual({ ok: true, slot: "afterlife" });

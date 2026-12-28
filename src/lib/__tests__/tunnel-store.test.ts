@@ -39,6 +39,8 @@ afterEach(() => {
 describe("tunnel-store", () => {
   test("namespaces pointer keys per slot", () => {
     expect(tunnelRedisKey("t3")).toBe("tunnel-url:t3");
+    expect(tunnelRedisKey("t3-phone")).toBe("tunnel-url:t3-phone");
+    expect(tunnelRedisKey("t3-worker")).toBe("tunnel-url:t3-worker");
     expect(tunnelRedisKey("afterlife")).toBe("tunnel-url:afterlife");
   });
 

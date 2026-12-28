@@ -90,6 +90,7 @@ keep = int(os.environ["KEEP"])
 exact_names = {
     "t3-state",
     "t3-url",
+    "t3-worker-url",
     "pybook-url",
     "pybook-tunnel-url",
     "afterlife-tunnel-url",
