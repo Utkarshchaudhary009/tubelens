@@ -464,6 +464,48 @@ jobs:
           fi
           rm -rf "$TMP" || true
 
+      # Build Steal CLI from source using Blood and log in via stdin when
+      # STEAL_API_KEY is configured (mode 0600 file, never on argv or logs).
+      # Bounded and fail-open so it never delays handoff readiness.
+      - name: Install and authenticate Steal CLI (fail-open)
+        if: steps.handoff_guard.outputs.yield != '1'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          STEAL_API_KEY: ${{ secrets.STEAL_API_KEY }}
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          mkdir -p "$HOME/.local/bin" || true
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          STEAL_BIN="$HOME/.local/bin/steal"
+          if [ ! -x "$STEAL_BIN" ]; then
+            if ! command -v blood >/dev/null 2>&1; then
+              echo "::warning::blood missing; skipping steal CLI build (fail-open)."
+              exit 0
+            fi
+            TMP_STEAL="$(mktemp -d /tmp/steal-cli-XXXXXX)"
+            if git clone --depth 1 https://github.com/Utkarshchaudhary009/steal.git "$TMP_STEAL/steal" \
+              && (cd "$TMP_STEAL/steal/cli" && blood build -o "$STEAL_BIN"); then
+              chmod 755 "$STEAL_BIN"
+              "$STEAL_BIN" version || true
+            else
+              echo "::warning::Failed to build steal CLI (fail-open)."
+            fi
+            rm -rf "$TMP_STEAL" || true
+          fi
+          if [ -x "$STEAL_BIN" ] && [ -n "${STEAL_API_KEY:-}" ]; then
+            echo "::add-mask::$STEAL_API_KEY"
+            if printf '%s\n' "$STEAL_API_KEY" | "$STEAL_BIN" auth login --no-verify >/dev/null 2>&1; then
+              echo "Steal CLI authenticated via STEAL_API_KEY secret (mode 0600, value not printed)."
+            else
+              echo "::warning::steal auth login failed (fail-open)."
+            fi
+          elif [ -z "${STEAL_API_KEY:-}" ]; then
+            echo "STEAL_API_KEY is not set; steal CLI left unauthenticated (fail-open)."
+          fi
+          exit 0
+
 
 
       - name: Check Z.AI key for GLM ACP (fail-open)
@@ -522,6 +564,7 @@ jobs:
       - name: Ensure T3 speech/transcription models
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
+        timeout-minutes: 3
         run: |
           MODELS_DIR="$HOME/.t3/userdata/speech/models"
           mkdir -p "$MODELS_DIR"
@@ -536,7 +579,7 @@ jobs:
               return 0
             fi
             rm -f "$tmp"
-            if curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o "$tmp" "$url" \
+            if curl -fsSL --retry 2 --retry-max-time 60 --connect-timeout 15 --max-time 60 -o "$tmp" "$url" \
               && printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c --status; then
               chmod 600 "$tmp"
               mv -f "$tmp" "$dest"
@@ -575,7 +618,7 @@ jobs:
             RUNTIME_TMP="${RUNTIME_DIR}.part.$$"
             rm -rf "$RUNTIME_TMP"
             mkdir -p "$(dirname "$RUNTIME_DIR")" "$RUNTIME_TMP"
-            if curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o "$RUNTIME_TGZ" "$RUNTIME_URL" \
+            if curl -fsSL --retry 2 --retry-max-time 60 --connect-timeout 15 --max-time 60 -o "$RUNTIME_TGZ" "$RUNTIME_URL" \
               && printf '%s  %s\n' "$RUNTIME_SHA" "$RUNTIME_TGZ" | sha256sum -c --status \
               && tar -xf "$RUNTIME_TGZ" -C "$RUNTIME_TMP" \
               && [ -s "$RUNTIME_TMP/libs/libaudiocpp.so.0.1.0" ]; then
