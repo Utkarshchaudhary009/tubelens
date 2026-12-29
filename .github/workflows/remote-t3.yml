@@ -104,11 +104,13 @@
 # t3code-auth.tar.enc in the private t3code-auth-enc artifact (1d) AND
 # t3-t3code-<run_number>-<attempt> cache (restore-key prefix t3-t3code-).
 #
-# T3 SPEECH / TRANSCRIPTION MODELS: T3 downloads local STT weights into
-# ~/.t3/userdata/speech/models/ (~699 MB). Rather than consuming another ~0.7 GB
-# of the 10 GB Actions cache quota, the workflow pre-seeds the pinned
-# Parakeet Unified EN 0.6B GGUF directly from HuggingFace
-# (~9s, SHA256-verified, atomic .part -> mv, fail-open) before `t3 serve`.
+# T3 SPEECH / TRANSCRIPTION & READ-ALOUD MODELS: T3 downloads local STT
+# weights (~699 MB), local TTS weights (~181 MB Kokoro + ~18 MB espeak data),
+# and the audio.cpp Linux runtime (~51 MB) into ~/.t3/userdata/speech/.
+# Rather than consuming ~1 GB of the 10 GB Actions cache quota, the workflow
+# pre-seeds pinned Parakeet Unified EN 0.6B GGUF, Kokoro-82M Q8 GGUF,
+# espeak-ng-data, and the audio.cpp runtime (SHA256-verified, atomic
+# .part -> mv, fail-open) before `t3 serve`.
 #
 # GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
 # AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
@@ -462,6 +464,48 @@ jobs:
           fi
           rm -rf "$TMP" || true
 
+      # Build Steal CLI from source using Blood and log in via stdin when
+      # STEAL_API_KEY is configured (mode 0600 file, never on argv or logs).
+      # Bounded and fail-open so it never delays handoff readiness.
+      - name: Install and authenticate Steal CLI (fail-open)
+        if: steps.handoff_guard.outputs.yield != '1'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          STEAL_API_KEY: ${{ secrets.STEAL_API_KEY }}
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          mkdir -p "$HOME/.local/bin" || true
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          STEAL_BIN="$HOME/.local/bin/steal"
+          if [ ! -x "$STEAL_BIN" ]; then
+            if ! command -v blood >/dev/null 2>&1; then
+              echo "::warning::blood missing; skipping steal CLI build (fail-open)."
+              exit 0
+            fi
+            TMP_STEAL="$(mktemp -d /tmp/steal-cli-XXXXXX)"
+            if git clone --depth 1 https://github.com/Utkarshchaudhary009/steal.git "$TMP_STEAL/steal" \
+              && (cd "$TMP_STEAL/steal/cli" && blood build -o "$STEAL_BIN"); then
+              chmod 755 "$STEAL_BIN"
+              "$STEAL_BIN" version || true
+            else
+              echo "::warning::Failed to build steal CLI (fail-open)."
+            fi
+            rm -rf "$TMP_STEAL" || true
+          fi
+          if [ -x "$STEAL_BIN" ] && [ -n "${STEAL_API_KEY:-}" ]; then
+            echo "::add-mask::$STEAL_API_KEY"
+            if printf '%s\n' "$STEAL_API_KEY" | "$STEAL_BIN" auth login --no-verify >/dev/null 2>&1; then
+              echo "Steal CLI authenticated via STEAL_API_KEY secret (mode 0600, value not printed)."
+            else
+              echo "::warning::steal auth login failed (fail-open)."
+            fi
+          elif [ -z "${STEAL_API_KEY:-}" ]; then
+            echo "STEAL_API_KEY is not set; steal CLI left unauthenticated (fail-open)."
+          fi
+          exit 0
+
 
 
       - name: Check Z.AI key for GLM ACP (fail-open)
@@ -513,13 +557,14 @@ jobs:
           fi
           exit 0
 
-      # Pre-seed T3 Code local speech/transcription models (~699 MB) directly
-      # from pinned HuggingFace revisions with SHA256 verification instead of
-      # spending GitHub Actions cache quota (already ~7.8/10 GB). Atomic
-      # .part -> mv so partial downloads are never kept; fail-open.
+      # Pre-seed T3 Code local STT (Parakeet ~699 MB) and TTS (Kokoro ~181 MB,
+      # espeak data ~18 MB, audio.cpp Linux runtime ~51 MB) from pinned
+      # revisions with SHA256 verification instead of spending GitHub Actions
+      # cache quota. Atomic .part -> mv; fail-open.
       - name: Ensure T3 speech/transcription models
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
+        timeout-minutes: 3
         run: |
           MODELS_DIR="$HOME/.t3/userdata/speech/models"
           mkdir -p "$MODELS_DIR"
@@ -534,7 +579,7 @@ jobs:
               return 0
             fi
             rm -f "$tmp"
-            if curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o "$tmp" "$url" \
+            if curl -fsSL --retry 2 --retry-max-time 60 --connect-timeout 15 --max-time 60 -o "$tmp" "$url" \
               && printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c --status; then
               chmod 600 "$tmp"
               mv -f "$tmp" "$dest"
@@ -549,6 +594,44 @@ jobs:
             "parakeet-unified-en-0.6b-Q8_0.gguf" \
             "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf" \
             "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"
+
+          fetch_model \
+            "kokoro-82m-q8_0.gguf" \
+            "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/dac3915042a8ddfbb79f87b108214fda57e4b753/Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf" \
+            "9a4ca6176460cdc8c7845b804c0bbe85a4791ee3ffff568a3fdadbb708c63f47"
+
+          AUDIO_CPP_TAG="t3-2026.12.19-signed"
+          fetch_model \
+            "audio-${AUDIO_CPP_TAG}-espeak-ng-data.bin" \
+            "https://github.com/pingdotgg/audio.cpp/releases/download/${AUDIO_CPP_TAG}/audio-${AUDIO_CPP_TAG}-espeak-ng-data.bin" \
+            "8cefee629855d41581b709e660a88692aa989403dbc8b94fb6a6d9ae1d5dafa8"
+
+          RUNTIME_DIR="$HOME/.t3/userdata/speech/runtime/audio-cpp-${AUDIO_CPP_TAG}-linux-x64"
+          RUNTIME_LIB="$RUNTIME_DIR/libs/libaudiocpp.so.0.1.0"
+          RUNTIME_DONE="$RUNTIME_DIR/.t3-complete"
+          if [ -s "$RUNTIME_DONE" ] && [ -s "$RUNTIME_LIB" ]; then
+            echo "audio.cpp runtime already present: $RUNTIME_DIR"
+          else
+            RUNTIME_URL="https://github.com/pingdotgg/audio.cpp/releases/download/${AUDIO_CPP_TAG}/audio-${AUDIO_CPP_TAG}-lib-linux-x64-vulkan.tar.gz"
+            RUNTIME_SHA="f8d7a4c78de278fa972f20e9056ed42f5195620c138c7e347cc058024913d1ab"
+            RUNTIME_TGZ="$(mktemp /tmp/audio-cpp.XXXXXX.tar.gz)"
+            RUNTIME_TMP="${RUNTIME_DIR}.part.$$"
+            rm -rf "$RUNTIME_TMP"
+            mkdir -p "$(dirname "$RUNTIME_DIR")" "$RUNTIME_TMP"
+            if curl -fsSL --retry 2 --retry-max-time 60 --connect-timeout 15 --max-time 60 -o "$RUNTIME_TGZ" "$RUNTIME_URL" \
+              && printf '%s  %s\n' "$RUNTIME_SHA" "$RUNTIME_TGZ" | sha256sum -c --status \
+              && tar -xf "$RUNTIME_TGZ" -C "$RUNTIME_TMP" \
+              && [ -s "$RUNTIME_TMP/libs/libaudiocpp.so.0.1.0" ]; then
+              printf '%s' "$AUDIO_CPP_TAG" > "$RUNTIME_TMP/.t3-complete"
+              rm -rf "$RUNTIME_DIR"
+              mv "$RUNTIME_TMP" "$RUNTIME_DIR"
+              echo "Downloaded and extracted audio.cpp runtime: $RUNTIME_DIR"
+            else
+              rm -rf "$RUNTIME_TMP"
+              echo "::warning::Failed to download or extract audio.cpp runtime (fail-open)."
+            fi
+            rm -f "$RUNTIME_TGZ"
+          fi
           exit 0
 
       # Signal the live predecessor that this successor has finished all slow
@@ -697,6 +780,42 @@ jobs:
         run: |
           mkdir -p ~/.t3/userdata ~/.t3/caches || true
           cp "$GITHUB_WORKSPACE/settings.json" ~/.t3/userdata/settings.json 2>/dev/null || true
+          python3 - "$HOME/.t3/userdata/settings.json" <<'EOF' || true
+          import json, os, stat, sys, tempfile
+          path = sys.argv[1]
+          default_model = "handy-computer/parakeet-unified-en-0.6b-gguf"
+          data = {}
+          if os.path.exists(path):
+            try:
+              with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+              if not isinstance(loaded, dict):
+                print("Skipping speechModelId default; settings.json root is not an object.")
+                sys.exit(0)
+              data = loaded
+            except Exception as exc:
+              print(f"Skipping speechModelId default; unreadable settings.json ({exc}).")
+              sys.exit(0)
+          if data.get("speechModelId"):
+            print(f"Keeping existing speechModelId: {data['speechModelId']}")
+            sys.exit(0)
+          data["speechModelId"] = default_model
+          dest_dir = os.path.dirname(path)
+          os.makedirs(dest_dir, exist_ok=True)
+          fd, tmp_path = tempfile.mkstemp(prefix=".settings-", dir=dest_dir)
+          try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+              json.dump(data, out, indent=2)
+            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+            os.replace(tmp_path, path)
+            print(f"Defaulted speechModelId to {default_model}")
+          except Exception as exc:
+            try:
+              os.unlink(tmp_path)
+            except OSError:
+              pass
+            print(f"Failed to set default speechModelId ({exc}); continuing (fail-open).")
+          EOF
           cp "$GITHUB_WORKSPACE/server-runtime.json" ~/.t3/userdata/server-runtime.json 2>/dev/null || true
           cp "$GITHUB_WORKSPACE/caches/opencode.json" ~/.t3/caches/opencode.json 2>/dev/null || true
           cat "$GITHUB_WORKSPACE/t3-runtime.json" 2>/dev/null || echo "No prior t3-runtime.json."
