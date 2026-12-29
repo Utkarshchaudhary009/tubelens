@@ -1,0 +1,42 @@
+name: coderabbit-autoreview
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "List matching PRs without commenting"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coderabbit-autoreview
+  cancel-in-progress: false
+
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Request CodeRabbit review on new PRs
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+          OWNER: ${{ github.repository_owner }}
+          DRY_RUN: "${{ inputs.dry_run || 'false' }}"
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PAT secret not set; skipping (fail-open)."
+            exit 0
+          fi
+          args=(--owner "$OWNER")
+          if [ "${DRY_RUN}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/coderabbit-autoreview.py "${args[@]}"
