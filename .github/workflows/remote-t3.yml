@@ -420,7 +420,7 @@ jobs:
 
 
       # agent-browser (Vercel Labs Rust CLI) drives headless Chrome for remote
-      # QA/dogfooding. Install it pinned for reproducibility on every fresh
+      # QA/dogfooding. Always install the latest release on every fresh
       # runner, fetch Chrome-for-Testing with system libs (--with-deps needs
       # sudo for apt on ubuntu-latest; intentionally fail-closed alongside
       # opencode via set -euo pipefail), and verify the install with doctor
@@ -429,7 +429,7 @@ jobs:
         if: steps.handoff_guard.outputs.yield != '1'
         run: |
           set -euo pipefail
-          npm install --global agent-browser@0.38.1
+          npm install --global agent-browser@latest
           NPM_GLOBAL_BIN="$(npm prefix --global)/bin"
           echo "$NPM_GLOBAL_BIN" >> "$GITHUB_PATH"
           export PATH="$NPM_GLOBAL_BIN:$PATH"

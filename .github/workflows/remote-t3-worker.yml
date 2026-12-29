@@ -57,7 +57,7 @@ jobs:
           TMP="$(mktemp -d /tmp/t3-worker-install-XXXXXX)"
 
           (
-            npm install --global t3@latest agent-browser@0.38.1
+            npm install --global t3@latest agent-browser@latest
           ) > "$TMP/npm.log" 2>&1 &
           PID_NPM=$!
 
