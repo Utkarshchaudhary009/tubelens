@@ -7,6 +7,21 @@ description: Operate Google Colab environments via the `colab` CLI. Use when ask
 
 Operate Google Colab environments via the `colab` CLI: provision CPU, GPU or TPU sessions, run Python/shell on the VM, sync files, and capture work as notebooks.
 
+## Speed budget (read before running anything)
+
+Optimize for **time-to-first-result**: a "run X on Colab" request should produce a working representative artifact quickly, not sit in a multi-minute full-quality render.
+
+- **Fast artifact first.** For media/render jobs, run the cheapest useful command first (`--help`, `--params`, `--lint`, one frame, `--draft`/`--preview`/low resolution). Never launch a full-resolution/long render or long job in a synchronous cell before measuring one frame/step.
+- **Measure, then multiply.** Time one frame or step, multiply by total frames/steps, and include setup time. If the projection is more than ~60s, report the ETA and either detach it (background PID + log/status file) or ask before running.
+- **Keep synchronous `colab exec` cells under ~60s.** Redirect long output to a log/status file instead of `subprocess.run(capture_output=True)` (captured stdout means silence and hits the CLI silence timeout). Detach long work, keep the kernel alive only if needed, and poll with bounded commands.
+- **Default deliverable is the draft/preview/stills.** Run full quality only when the user asks for it or the measured budget fits the request.
+- **Failure example (2026-12-29 Bloodshot):** a notebook synchronously rendered `copper_relay` at 1920x1080@60 for **260s** when `--draft` took **8s**, and an earlier Celadon draft blocked a cell for **>400s**. That is the exact "took too long" mistake: always render one still/frame first, measure it, and ship the draft unless full quality is requested.
+
+| Rule | Enforced by |
+|---|---|
+| Fast artifact before full render | This skill (loaded for every Colab task); no repo hook intercepts arbitrary remote render commands |
+| Measure one frame/step; keep synchronous cells under ~60s; detach/report longer work | This skill; report timing/ETA before launching anything projected >60s |
+
 ## Installation
 
 If the user does not already have the `colab` tool installed, it can be acquired

@@ -73,6 +73,16 @@ Review MUST check: bugs, incorrect behavior, missing edge cases, reliability pro
 
 One branch per phase → PR → Vercel preview → validation + e2e → up to 3 bot/review rounds → merge gate → merge → update roadmap checkbox on `main` → production health + relevant endpoint verification. Phase 1 additionally requires 7-day health/p95 validation before its phase can be declared complete.
 
+## Remote compute (Colab/Kaggle)
+
+- Return a working representative artifact fast. For media/rendering tasks start with `--help`, `--lint`/`--params`, one frame, or `--draft`/`--preview`; never launch an unmeasured full-resolution render or long job in a synchronous `colab exec` cell.
+- Time one frame/step, multiply by total, keep synchronous cells under ~60s, and report the ETA or detach (background PID + log/status file + keepalive) anything longer. Full workflow: `.agents/skills/colab-operator/SKILL.md`; Kaggle: `.agents/skills/kaggle-cli/SKILL.md`.
+
+| Rule | Enforced by |
+|---|---|
+| Fast representative artifact before full render | `.agents/skills/colab-operator/SKILL.md` (loaded for every Colab task); no repo code path intercepts arbitrary remote render commands |
+| Measure one frame/step before long work; keep synchronous cells under ~60s | Same skill plus this rule; timing/ETA must be shown before launching anything projected >60s |
+
 ## Verification steps (no local e2e)
 
 1. `bun run lint` + `npx tsc --noEmit` + `bun test` pass before PR/after genuine fixes.
