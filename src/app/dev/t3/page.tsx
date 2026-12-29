@@ -16,9 +16,9 @@ import {
 // `#token=` hash fragment never reaches any server — the browser consumes it
 // locally and auto-pairs. Each pairing token is single-use, so remote-t3 mints
 // separate URLs for laptop (`t3`) and phone (`t3-phone`), and the optional
-// UI-testing worker publishes to `t3-worker`.
+// Space runner publishes to `t3-space`.
 // - `/dev/t3` auto-detects mobile User-Agents (`t3-phone`, falling back to `t3`).
-// - `/dev/t3?device=laptop|phone|worker` forces a specific slot.
+// - `/dev/t3?device=laptop|phone|space` forces a specific slot.
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
@@ -62,8 +62,8 @@ function DeviceLinks() {
         Phone
       </a>
       {" · "}
-      <a className="underline" href="/dev/t3?device=worker">
-        Worker
+      <a className="underline" href="/dev/t3?device=space">
+        Space
       </a>
     </p>
   );
@@ -93,7 +93,7 @@ export default async function DevT3Page({
     rec = picked.record;
   }
   const workflowName =
-    activeSlot === "t3-worker" ? "remote-t3-worker" : "remote-t3";
+    activeSlot === "t3-space" ? "remote-t3-space" : "remote-t3";
   if (rec?.url && isT3PairingUrl(rec.url)) {
     const ageMs = Date.now() - Date.parse(rec.updatedAt);
     if (!Number.isNaN(ageMs) && ageMs <= STALE_AFTER_MS) {
