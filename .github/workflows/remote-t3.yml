@@ -7,8 +7,8 @@
 # `t3 serve` + save fresh state + exit, then restores and boots in ~15s.
 # The job runs
 # `t3 serve` (global t3 CLI binary), exposes :3773 via cloudflared, publishes the pairing URL
-# once, then idles 90 min on a plain sleep keepalive so the tunnel and
-# `t3 serve` stay up for already-paired devices (job budget 300 min).
+# once, then idles 5 hours (300 min) on a plain sleep keepalive so the tunnel
+# and `t3 serve` stay up for already-paired devices (job budget 360 min).
 #
 # CRITICAL OTP catch (live probe): `t3 serve` prints
 #   Connection string: http://127.0.0.1:3773
@@ -237,7 +237,7 @@ permissions:
 jobs:
   remote:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 360
     env:
       GH_TOKEN: ${{ secrets.PAT }}
       GITHUB_TOKEN: ${{ secrets.PAT }}
@@ -1529,13 +1529,13 @@ jobs:
           export GH_TOKEN
 
           # Single-mint policy: pairing URL was published once above.
-          # Stay alive up to 90 min (5400s). At 84 min (5040s), dispatch a
+          # Stay alive up to 5 hours (18000s). At 4h54m (17640s), dispatch a
           # successor to pre-warm in parallel while we keep serving. Whenever
           # a newer run uploads t3-handoff-ready-$ME (either auto pre-warm or
           # manual dispatch), exit Keep alive immediately so we stop `t3 serve`,
           # save fresh state, and hand off with zero lost messages.
-          MAX_SECONDS=5400
-          PREWARM_AT=5040
+          MAX_SECONDS=18000
+          PREWARM_AT=17640
           START_TS="$(date +%s)"
           PREWARM_TS=$((START_TS + PREWARM_AT))
           EXPIRES_TS=$((START_TS + MAX_SECONDS))
@@ -1578,7 +1578,7 @@ jobs:
           NEXT_DISPATCH_RETRY=0
           SUCCESSOR_SEEN=0
           DEAD_COUNT=0
-          echo "T3 session live; keepalive up to 90m (pre-warm handoff at 84m)."
+          echo "T3 session live; keepalive up to 5h (pre-warm handoff at 4h54m)."
           while true; do
             sleep 15
             NOW="$(date +%s)"
@@ -1601,7 +1601,7 @@ jobs:
               fi
             fi
 
-            # At 84 min, pre-warm the next runner if none is already active.
+            # At 4h54m (6 min before expiry), pre-warm the next runner if none is already active.
             if [ -n "$PAT_TOKEN" ] && [ "$DISPATCHED_SUCCESSOR" = 0 ] && [ "$SUCCESSOR_SEEN" = 0 ] && [ "$ELAPSED" -ge "$PREWARM_AT" ] && [ "$ELAPSED" -ge "$NEXT_DISPATCH_RETRY" ]; then
               if GH_TOKEN="$PAT_TOKEN" gh workflow run remote-t3.yml --repo "$GITHUB_REPOSITORY" --ref main; then
                 echo "Dispatched successor runner at ${ELAPSED}s to pre-warm while staying live."
@@ -1634,7 +1634,7 @@ jobs:
               case "$TUN_CODE" in
                 2??|3??|4??) TUN_ALIVE=1 ;;
               esac
-              echo "[${ELAPSED}s/5400s] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE successor_seen=$SUCCESSOR_SEEN"
+              echo "[${ELAPSED}s/${MAX_SECONDS}s] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE successor_seen=$SUCCESSOR_SEEN"
               if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
                 DEAD_COUNT=0
               else
@@ -2199,7 +2199,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/t3-storage-prune.sh"
 
       # Fallback self-chain: only dispatch a new run when no successor is
-      # already live/queued (normally the pre-warm at 84m already started one).
+      # already live/queued (normally the pre-warm at 4h54m already started one).
       # PAT is required: events created with GITHUB_TOKEN do not trigger workflows.
       - name: Self-chain next run
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.handoff_guard.outcome == 'success' && steps.tunnel.outcome == 'success' && steps.tunnel.outputs.host != ''
