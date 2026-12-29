@@ -69,15 +69,18 @@ function getRedis(cfg: RedisConfig): Redis {
 }
 
 /** Accept either an already-deserialized object or a JSON string. */
-export function parseTunnelRecordValue(raw: unknown): TunnelRecord | null {
+export function parseTunnelRecordValue(
+  raw: unknown,
+  slot?: TunnelSlot,
+): TunnelRecord | null {
   if (typeof raw === "string") {
     try {
-      return parseStoredTunnel(JSON.parse(raw));
+      return parseStoredTunnel(JSON.parse(raw), slot);
     } catch {
       return null;
     }
   }
-  return parseStoredTunnel(raw);
+  return parseStoredTunnel(raw, slot);
 }
 
 async function readFromBlob(slot: TunnelSlot): Promise<TunnelRecord | null> {
@@ -90,7 +93,7 @@ async function readFromBlob(slot: TunnelSlot): Promise<TunnelRecord | null> {
   if (!result || result.statusCode !== 200) {
     return null;
   }
-  return parseStoredTunnel(await new Response(result.stream).json());
+  return parseStoredTunnel(await new Response(result.stream).json(), slot);
 }
 
 /**
@@ -105,7 +108,7 @@ export async function readTunnelRecord(
   const cfg = redisConfig();
   if (cfg) {
     const raw = await getRedis(cfg).get<unknown>(tunnelRedisKey(slot));
-    return raw === null ? null : parseTunnelRecordValue(raw);
+    return raw === null ? null : parseTunnelRecordValue(raw, slot);
   }
   return readFromBlob(slot);
 }

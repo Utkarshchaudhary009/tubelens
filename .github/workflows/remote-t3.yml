@@ -29,6 +29,14 @@
 #   PAT — repo PAT with Actions read/write (see unit-test.yml convention)
 #     for the handoff-guard self-cancel, pre-warm dispatch, and self-chain
 #     (`gh workflow run`; the GITHUB_TOKEN cannot trigger another workflow).
+#   TAILSCALE_AUTHKEY — optional Tailscale auth key (reusable + ephemeral)
+#     or OAuth client secret (`tskey-client-...`). When set, exposes :3773 on
+#     a permanent `https://<hostname>.<tailnet>.ts.net` URL via Tailscale Serve
+#     (or Funnel when repo variable `TAILSCALE_FUNNEL` is `true`). Fail-open:
+#     falls back to a Cloudflare quick tunnel on error or when unset.
+#   TAILSCALE_HOSTNAME (var, default `t3-runner`), TAILSCALE_FUNNEL (var,
+#     default `false`), TAILSCALE_TAGS (var, default `tag:t3-runner`, used
+#     with OAuth `tskey-client-*` keys) — optional Tailscale overrides.
 #   VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID — optional Vercel CLI
 #     wiring for the pre-publish `vercel inspect` diagnostic. Fail-open:
 #     when any is absent the diagnostic is skipped and the existing
@@ -1276,11 +1284,15 @@ jobs:
           } > "$GITHUB_WORKSPACE/t3-url.txt"
           echo "T3 startup is ready: HTTP listener and pairing details are available (credential masked)."
 
-      - name: Start Cloudflare quick tunnel + publish pairing URL
+      - name: Start permanent Tailscale or Cloudflare quick tunnel + publish pairing URL
         if: steps.handoff_guard.outputs.yield != '1'
         id: tunnel
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
+          TAILSCALE_FUNNEL: ${{ vars.TAILSCALE_FUNNEL }}
+          TAILSCALE_TAGS: ${{ vars.TAILSCALE_TAGS }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
@@ -1288,57 +1300,142 @@ jobs:
           if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
             echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
           fi
-          # Quick Tunnels can be rate-limited (HTTP 429). Do not silently
+          if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
+            echo "::add-mask::$TAILSCALE_AUTHKEY"
+          fi
+          TUNNEL_HOST=""
+          TUNNEL_KIND=""
+          TS_MODE="serve"
+
+          # Preferred permanent URL: Tailscale Serve (private tailnet HTTPS) or
+          # Funnel (public HTTPS when TAILSCALE_FUNNEL=true). Fail-open: falls
+          # back to Cloudflare Quick Tunnel below if unset or provisioning fails.
+          if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
+            TS_HOSTNAME="${TAILSCALE_HOSTNAME:-t3-runner}"
+            TS_TAGS="${TAILSCALE_TAGS:-tag:t3-runner}"
+            TS_MODE="serve"
+            if [ "${TAILSCALE_FUNNEL:-false}" = "true" ]; then
+              TS_MODE="funnel"
+            fi
+            echo "Provisioning Tailscale (${TS_MODE}) as hostname=${TS_HOSTNAME}..."
+            rm -f /tmp/tailscale-host.txt
+            set +e
+            (
+              set -euo pipefail
+              if ! command -v tailscale >/dev/null 2>&1; then
+                timeout 120 bash -c 'curl -fsSL --connect-timeout 20 --max-time 60 https://tailscale.com/install.sh | sh'
+              fi
+              if ! sudo tailscale status >/dev/null 2>&1; then
+                if command -v systemctl >/dev/null 2>&1 && sudo systemctl start tailscaled 2>/dev/null; then
+                  :
+                else
+                  sudo mkdir -p /var/lib/tailscale /var/run/tailscale
+                  sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock > /tmp/tailscaled.log 2>&1 &
+                fi
+                for _i in $(seq 1 15); do
+                  [ -S /var/run/tailscale/tailscaled.sock ] && break
+                  sleep 1
+                done
+              fi
+              TS_KEY_BASE="${TAILSCALE_AUTHKEY%%\?*}"
+              TS_KEY_QUERY=""
+              case "$TAILSCALE_AUTHKEY" in
+                *\?*) TS_KEY_QUERY="?${TAILSCALE_AUTHKEY#*\?}" ;;
+                tskey-client-*) TS_KEY_QUERY="?ephemeral=true&preauthorized=true" ;;
+              esac
+              umask 077
+              TS_KEY_FILE="$(mktemp)"
+              trap 'rm -f "$TS_KEY_FILE"' EXIT
+              printf '%s' "${TS_KEY_BASE}${TS_KEY_QUERY}" > "$TS_KEY_FILE"
+              chmod 600 "$TS_KEY_FILE"
+              TS_AUTH_ARG="file:${TS_KEY_FILE}"
+              TS_UP_ARGS=(--authkey="$TS_AUTH_ARG" --hostname="$TS_HOSTNAME" --accept-dns=false)
+              case "$TAILSCALE_AUTHKEY" in
+                tskey-client-*)
+                  TS_UP_ARGS+=("--advertise-tags=$TS_TAGS")
+                  ;;
+              esac
+              sudo timeout 60 tailscale up "${TS_UP_ARGS[@]}"
+              TS_DNS="$(sudo tailscale status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Self") or {}).get("DNSName") or "").rstrip("."))')"
+              if ! printf '%s' "$TS_DNS" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net$'; then
+                echo "Tailscale DNSName invalid or MagicDNS disabled: ${TS_DNS:-<empty>}" >&2
+                exit 1
+              fi
+              sudo timeout 60 tailscale "$TS_MODE" --bg 3773
+              printf '%s' "https://${TS_DNS}" > /tmp/tailscale-host.txt
+            )
+            TS_RC=$?
+            set -e
+            if [ "$TS_RC" -eq 0 ]; then
+              TUNNEL_HOST="$(cat /tmp/tailscale-host.txt 2>/dev/null || true)"
+              rm -f /tmp/tailscale-host.txt
+              if [ -n "$TUNNEL_HOST" ]; then
+                TUNNEL_KIND="tailscale-${TS_MODE}"
+                echo "Tailscale (${TS_MODE}) provisioned at $TUNNEL_HOST"
+              fi
+            else
+              rm -f /tmp/tailscale-host.txt
+              echo "::warning::Tailscale (${TS_MODE}) setup failed; falling back to Cloudflare Quick Tunnel."
+              sudo tailscale serve reset 2>/dev/null || true
+              sudo tailscale funnel reset 2>/dev/null || true
+              sudo tailscale logout 2>/dev/null || true
+              TUNNEL_HOST=""
+            fi
+          fi
+
+          # Fallback: Quick Tunnels can be rate-limited (HTTP 429). Do not silently
           # continue into a save-and-self-chain cycle with no public endpoint.
           # Retry with increasing delays, and stop each failed cloudflared
           # process before requesting another tunnel.
-          TUNNEL_HOST=""
-          MAX_TUNNEL_ATTEMPTS=4
-          CLOUDFLARED_PID=""
-          for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
-            : > /tmp/cloudflared.log
-            nohup cloudflared tunnel --url http://localhost:3773 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-            CLOUDFLARED_PID=$!
-            echo "Requesting Cloudflare Quick Tunnel (attempt $attempt/$MAX_TUNNEL_ATTEMPTS)..."
+          if [ -z "$TUNNEL_HOST" ]; then
+            MAX_TUNNEL_ATTEMPTS=4
+            CLOUDFLARED_PID=""
+            for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
+              : > /tmp/cloudflared.log
+              nohup cloudflared tunnel --url http://localhost:3773 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+              CLOUDFLARED_PID=$!
+              echo "Requesting Cloudflare Quick Tunnel (attempt $attempt/$MAX_TUNNEL_ATTEMPTS)..."
 
-            # Wait up to 90 seconds, but detect an early exit (for example,
-            # Cloudflare's immediate 429 response) instead of sleeping blindly.
-            for i in $(seq 1 45); do
-              TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-              if [ -n "$TUNNEL_HOST" ]; then break; fi
-              if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
-                echo "cloudflared exited before publishing a tunnel URL."
+              # Wait up to 90 seconds, but detect an early exit (for example,
+              # Cloudflare's immediate 429 response) instead of sleeping blindly.
+              for i in $(seq 1 45); do
+                TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+                if [ -n "$TUNNEL_HOST" ]; then break; fi
+                if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+                  echo "cloudflared exited before publishing a tunnel URL."
+                  break
+                fi
+                sleep 2
+              done
+
+              if [ -n "$TUNNEL_HOST" ]; then
+                TUNNEL_KIND="cloudflare-quick"
+                echo "Cloudflare Quick Tunnel provisioned on attempt $attempt."
                 break
               fi
-              sleep 2
+
+              echo "Tunnel attempt $attempt did not produce a public URL."
+              tail -n 20 /tmp/cloudflared.log || true
+
+              if kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+                kill "$CLOUDFLARED_PID" 2>/dev/null || true
+                wait "$CLOUDFLARED_PID" 2>/dev/null || true
+              fi
+
+              if [ "$attempt" -lt "$MAX_TUNNEL_ATTEMPTS" ]; then
+                case "$attempt" in
+                  1) RETRY_DELAY=60 ;;
+                  2) RETRY_DELAY=120 ;;
+                  *) RETRY_DELAY=240 ;;
+                esac
+                echo "Retrying Cloudflare provisioning in $RETRY_DELAY seconds."
+                sleep "$RETRY_DELAY"
+              fi
             done
-
-            if [ -n "$TUNNEL_HOST" ]; then
-              echo "Cloudflare Quick Tunnel provisioned on attempt $attempt."
-              break
-            fi
-
-            echo "Tunnel attempt $attempt did not produce a public URL."
-            tail -n 20 /tmp/cloudflared.log || true
-
-            if kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
-              kill "$CLOUDFLARED_PID" 2>/dev/null || true
-              wait "$CLOUDFLARED_PID" 2>/dev/null || true
-            fi
-
-            if [ "$attempt" -lt "$MAX_TUNNEL_ATTEMPTS" ]; then
-              case "$attempt" in
-                1) RETRY_DELAY=60 ;;
-                2) RETRY_DELAY=120 ;;
-                *) RETRY_DELAY=240 ;;
-              esac
-              echo "Retrying Cloudflare provisioning in $RETRY_DELAY seconds."
-              sleep "$RETRY_DELAY"
-            fi
-          done
+          fi
 
           if [ -z "$TUNNEL_HOST" ]; then
-            echo "::error::Cloudflare Quick Tunnel provisioning failed after $MAX_TUNNEL_ATTEMPTS attempts. State will still be saved, but this run will not self-chain without a tunnel."
+            echo "::error::Tunnel provisioning failed (Tailscale if configured, and $MAX_TUNNEL_ATTEMPTS Cloudflare attempts). State will still be saved, but this run will not self-chain without a tunnel."
             tail -n 60 /tmp/cloudflared.log || true
             exit 1
           fi
@@ -1386,26 +1483,21 @@ jobs:
             echo "Fresh laptop mint unavailable; using the t3 serve log pairing URL."
             PAIRING_PUBLIC="$(printf '%s' "$LOCAL_PAIRING" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
           fi
-          case "$PAIRING_PUBLIC" in
-            https://*.trycloudflare.com/pair\#token=?*) ;;
-            *)
-              echo "Host-swapped laptop pairing URL looks wrong (fail-open: ending publish; work is still saved and chained)."
-              rm -f "$GITHUB_WORKSPACE/t3-url.txt"
-              exit 0
-              ;;
-          esac
+          PAIRING_RE='^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.trycloudflare\.com|\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net)(:[0-9]{1,5})?/pair#token=[^[:space:]]+$'
+          if ! printf '%s' "$PAIRING_PUBLIC" | grep -Eq "$PAIRING_RE"; then
+            echo "Host-swapped laptop pairing URL looks wrong (fail-open: ending publish; work is still saved and chained)."
+            rm -f "$GITHUB_WORKSPACE/t3-url.txt"
+            exit 0
+          fi
           echo "::add-mask::$PAIRING_PUBLIC"
 
           PHONE_PAIRING="$(mint_pair_url "phone")"
-          case "$PHONE_PAIRING" in
-            https://*.trycloudflare.com/pair\#token=?*)
-              echo "::add-mask::$PHONE_PAIRING"
-              ;;
-            *)
-              echo "::warning::Phone pairing URL mint failed; laptop URL remains live (fail-open)."
-              PHONE_PAIRING=""
-              ;;
-          esac
+          if printf '%s' "$PHONE_PAIRING" | grep -Eq "$PAIRING_RE"; then
+            echo "::add-mask::$PHONE_PAIRING"
+          else
+            echo "::warning::Phone pairing URL mint failed; laptop URL remains live (fail-open)."
+            PHONE_PAIRING=""
+          fi
 
           {
             echo "PUBLIC_TUNNEL=$TUNNEL_HOST"
@@ -1432,7 +1524,11 @@ jobs:
           echo "Bare tunnel root (manual token entry — avoid):"
           echo "  $TUNNEL_HOST"
           echo "=================================================="
-          curl -s -o /dev/null -w "tunnel probe http_code=%{http_code}\n" --max-time 10 "$TUNNEL_HOST/" || true
+          if [ "$TUNNEL_KIND" = "tailscale-serve" ]; then
+            echo "tunnel probe skipped (tailscale serve is tailnet-private)"
+          else
+            curl -s -o /dev/null -w "tunnel probe http_code=%{http_code}\n" --max-time 10 "$TUNNEL_HOST/" || true
+          fi
           if ! command -v vercel >/dev/null 2>&1 || [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
             echo "Vercel CLI or secrets not set; skipping optional vercel diagnostic (PAT/Blob flow unchanged)."
           else
@@ -1682,6 +1778,11 @@ jobs:
             fi
           done
           pkill -TERM cloudflared 2>/dev/null || true
+          if command -v tailscale >/dev/null 2>&1; then
+            sudo tailscale serve reset 2>/dev/null || true
+            sudo tailscale funnel reset 2>/dev/null || true
+            sudo tailscale logout 2>/dev/null || true
+          fi
           exit 0
 
 
