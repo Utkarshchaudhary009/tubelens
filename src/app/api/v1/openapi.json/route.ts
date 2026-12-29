@@ -1606,7 +1606,7 @@ export function buildOpenApiDocument() {
           operationId: "postTunnelUrl",
           summary: "Publish a throwaway tunnel URL (bearer-gated)",
           description:
-            "Publisher write: body {name, url, runId?} with Authorization: Bearer <TUNNEL_UPDATE_TOKEN> overwrites one slot's pointer. PUT is an alias. url must be an https://*.trycloudflare.com URL. Private, no-store.",
+            "Publisher write: body {name, url, runId?} with Authorization: Bearer <TUNNEL_UPDATE_TOKEN> overwrites one slot's pointer. PUT is an alias. url must be an https://*.trycloudflare.com URL (t3, t3-phone, and t3-space also accept https://<machine>.<tailnet>.ts.net). Private, no-store.",
           requestBody: {
             required: true,
             content: {

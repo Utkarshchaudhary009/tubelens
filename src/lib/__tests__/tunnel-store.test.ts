@@ -81,4 +81,19 @@ describe("tunnel-store", () => {
     expect(parseTunnelRecordValue({ url: "nope" })).toBeNull();
     expect(parseTunnelRecordValue(null)).toBeNull();
   });
+
+  test("accepts Tailscale ts.net records only for T3 slots", () => {
+    const tsRecord = {
+      url: "https://t3-runner.tail12345.ts.net/pair#token=ABC234",
+      runId: "456",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    expect(parseTunnelRecordValue(JSON.stringify(tsRecord), "t3")).toEqual(
+      tsRecord,
+    );
+    expect(parseTunnelRecordValue(tsRecord, "t3-phone")).toEqual(tsRecord);
+    expect(parseTunnelRecordValue(tsRecord, "t3-space")).toEqual(tsRecord);
+    expect(parseTunnelRecordValue(tsRecord, "transcript")).toBeNull();
+    expect(parseTunnelRecordValue(tsRecord)).toBeNull();
+  });
 });
