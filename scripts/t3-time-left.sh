@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Print how much time is left on the current T3 GitHub Actions runner.
 # Reads ~/.t3/userdata/runner-status.json (written by remote-t3.yml and
-# remote-t3-worker.yml). Falls back to `t3 serve` process uptime when running
+# remote-t3-space.yml). Falls back to `t3 serve` process uptime when running
 # on an older runner without runner-status.json.
 #
 # Usage:

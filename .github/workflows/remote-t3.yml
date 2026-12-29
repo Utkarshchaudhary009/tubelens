@@ -1303,7 +1303,7 @@ jobs:
           echo "  https://tubelens-neon.vercel.app/dev/t3"
           echo "  Laptop: https://tubelens-neon.vercel.app/dev/t3?device=laptop"
           echo "  Phone:  https://tubelens-neon.vercel.app/dev/t3?device=phone"
-          echo "  Worker: https://tubelens-neon.vercel.app/dev/t3?device=worker"
+          echo "  Space:  https://tubelens-neon.vercel.app/dev/t3?device=space"
           echo "Direct laptop pairing URL (carries token in #fragment):"
           echo "  $PAIRING_PUBLIC"
           if [ -n "$PHONE_PAIRING" ]; then

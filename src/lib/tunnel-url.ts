@@ -19,8 +19,8 @@ import { readBoundedJson } from "./validate";
  * `/pair#token=` URL posted by the remote-t3 workflow — the fragment carries
  * the token so /dev/t3 can auto-pair); `t3-phone` = second single-use T3
  * pairing URL for mobile devices (auto-selected on mobile User-Agents or via
- * /dev/t3?device=phone); `t3-worker` = optional on-demand extra RAM/UI-test
- * worker runner published by remote-t3-worker.yml (/dev/t3?device=worker);
+ * /dev/t3?device=phone); `t3-space` = optional on-demand extra RAM/UI-test
+ * Space runner published by remote-t3-space.yml (/dev/t3?device=space);
  * `transcript` = throwaway tts-test helper (speak/transcript server published
  * by the tts-tunnel-test workflow); `decision` = throwaway decision-model
  * helper (Ollama + Qwen3-0.6B published by the decision-tunnel-test workflow);
@@ -35,7 +35,7 @@ import { readBoundedJson } from "./validate";
 export const tunnelSlotSchema = z.enum([
   "t3",
   "t3-phone",
-  "t3-worker",
+  "t3-space",
   "transcript",
   "decision",
   "afterlife",
@@ -49,21 +49,21 @@ const MOBILE_UA_RE = /\b(Android|iPhone|iPad|iPod|Mobile)\b/i;
 /** Pick which T3 pairing slot `/dev/t3` should open for a request.
  * Explicit `?device=` overrides User-Agent detection:
  * - `phone` → `t3-phone`
- * - `worker` → `t3-worker`
+ * - `space` → `t3-space`
  * - `laptop` → `t3`
  * When omitted, mobile User-Agents try `t3-phone` first with fallback to `t3`
  * so phones seamlessly work during rollout or if only one token published. */
 export function selectDevT3Slot(
   deviceParam: string | string[] | undefined,
   userAgent: string | null | undefined,
-): { slot: "t3" | "t3-phone" | "t3-worker"; fallback?: "t3" } {
+): { slot: "t3" | "t3-phone" | "t3-space"; fallback?: "t3" } {
   const raw = Array.isArray(deviceParam) ? deviceParam[0] : deviceParam;
   const device = raw?.trim().toLowerCase();
   if (device === "phone") {
     return { slot: "t3-phone" };
   }
-  if (device === "worker") {
-    return { slot: "t3-worker" };
+  if (device === "space") {
+    return { slot: "t3-space" };
   }
   if (device === "laptop") {
     return { slot: "t3" };
@@ -244,7 +244,7 @@ export async function handleTunnelGet(req: NextRequest, deps: TunnelDeps) {
  * (bare GET/?name=nope must be 400, never a 200 null). */
 export function resolveSlot(
   raw: unknown,
-  hint = "Pass ?name=t3, ?name=t3-phone, ?name=t3-worker, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser — e.g. GET /api/v1/tunnel-url?name=t3.",
+  hint = "Pass ?name=t3, ?name=t3-phone, ?name=t3-space, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser — e.g. GET /api/v1/tunnel-url?name=t3.",
 ):
   | { ok: true; slot: TunnelSlot }
   | {
@@ -311,7 +311,7 @@ export async function handleTunnelWrite(req: NextRequest, deps: TunnelDeps) {
       : undefined;
   const slot = resolveSlot(
     bodyName === undefined ? req.nextUrl.searchParams.get("name") : bodyName,
-    "Send {name: 't3'|'t3-phone'|'t3-worker'|'transcript'|'decision'|'afterlife'|'pybook'|'my-browser'} in the JSON body (or as ?name=) — those are the only tunnel slots.",
+    "Send {name: 't3'|'t3-phone'|'t3-space'|'transcript'|'decision'|'afterlife'|'pybook'|'my-browser'} in the JSON body (or as ?name=) — those are the only tunnel slots.",
   );
   if (!slot.ok) {
     return errorResponse(requestId, slot.error);

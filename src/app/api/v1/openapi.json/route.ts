@@ -1562,7 +1562,7 @@ export function buildOpenApiDocument() {
           operationId: "getTunnelUrl",
           summary: "Read a published throwaway tunnel URL",
           description:
-            "Public read of one named tunnel slot (?name=t3, ?name=t3-phone, ?name=t3-worker, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot (or t3-phone on mobile / ?device=phone, t3-worker on ?device=worker); /afterlife/* redirects to the afterlife slot's Antra API tunnel; /pybook/* redirects to the pybook slot's pybookapi tunnel; my-browser exposes only the bare relay tunnel host (no secret).",
+            "Public read of one named tunnel slot (?name=t3, ?name=t3-phone, ?name=t3-space, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser, always required): { data: { url, runId, updatedAt } } or { data: null } when nothing has published that slot yet. Private, no-store. /dev/t3 redirects to the t3 slot (or t3-phone on mobile / ?device=phone, t3-space on ?device=space); /afterlife/* redirects to the afterlife slot's Antra API tunnel; /pybook/* redirects to the pybook slot's pybookapi tunnel; my-browser exposes only the bare relay tunnel host (no secret).",
           parameters: [
             {
               name: "name",
@@ -1573,7 +1573,7 @@ export function buildOpenApiDocument() {
                 enum: [
                   "t3",
                   "t3-phone",
-                  "t3-worker",
+                  "t3-space",
                   "transcript",
                   "decision",
                   "afterlife",
@@ -1582,7 +1582,7 @@ export function buildOpenApiDocument() {
                 ],
               },
               description:
-                "Tunnel slot: t3 (T3 remote-dev laptop pairing URL), t3-phone (T3 mobile pairing URL), t3-worker (on-demand UI-testing worker pairing URL), transcript (throwaway tts-test helper), decision (throwaway Qwen3-0.6B decision helper), afterlife (Antra API helper fronted by /afterlife/*), pybook (pybookapi helper fronted by /pybook/*), or my-browser (bare quick-tunnel host for the My Browser CDP relay).",
+                "Tunnel slot: t3 (T3 remote-dev laptop pairing URL), t3-phone (T3 mobile pairing URL), t3-space (on-demand Space pairing URL), transcript (throwaway tts-test helper), decision (throwaway Qwen3-0.6B decision helper), afterlife (Antra API helper fronted by /afterlife/*), pybook (pybookapi helper fronted by /pybook/*), or my-browser (bare quick-tunnel host for the My Browser CDP relay).",
             },
           ],
           responses: {
@@ -1620,7 +1620,7 @@ export function buildOpenApiDocument() {
                       enum: [
                         "t3",
                         "t3-phone",
-                        "t3-worker",
+                        "t3-space",
                         "transcript",
                         "decision",
                         "afterlife",
