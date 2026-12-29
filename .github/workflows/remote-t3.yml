@@ -1346,9 +1346,9 @@ jobs:
               umask 077
               TS_KEY_FILE="$(mktemp)"
               trap 'rm -f "$TS_KEY_FILE"' EXIT
-              printf '%s' "$TS_KEY_BASE" > "$TS_KEY_FILE"
+              printf '%s' "${TS_KEY_BASE}${TS_KEY_QUERY}" > "$TS_KEY_FILE"
               chmod 600 "$TS_KEY_FILE"
-              TS_AUTH_ARG="file:${TS_KEY_FILE}${TS_KEY_QUERY}"
+              TS_AUTH_ARG="file:${TS_KEY_FILE}"
               TS_UP_ARGS=(--authkey="$TS_AUTH_ARG" --hostname="$TS_HOSTNAME" --accept-dns=false)
               case "$TAILSCALE_AUTHKEY" in
                 tskey-client-*)
@@ -1435,7 +1435,7 @@ jobs:
           fi
 
           if [ -z "$TUNNEL_HOST" ]; then
-            echo "::error::Tunnel provisioning failed after $MAX_TUNNEL_ATTEMPTS Cloudflare attempts. State will still be saved, but this run will not self-chain without a tunnel."
+            echo "::error::Tunnel provisioning failed (Tailscale if configured, and $MAX_TUNNEL_ATTEMPTS Cloudflare attempts). State will still be saved, but this run will not self-chain without a tunnel."
             tail -n 60 /tmp/cloudflared.log || true
             exit 1
           fi
