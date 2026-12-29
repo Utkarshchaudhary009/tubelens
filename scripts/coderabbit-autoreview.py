@@ -38,15 +38,23 @@ def already_requested(repo, number):
 
 def owned_repos(owner):
     repos = gh_ndjson("user/repos?per_page=100")
-    names = {
-        repo["full_name"]
+    entries = {
+        (repo["full_name"], bool(repo.get("private")))
         for repo in repos
         if repo["owner"]["login"].lower() == owner.lower()
         and not repo.get("archived")
         and not repo.get("fork")
         and (repo.get("permissions") or {}).get("push", False)
     }
-    return sorted(names)
+    return sorted(entries)
+
+
+def repo_label(repo, private):
+    return "[private]" if private else repo
+
+
+def pr_label(repo, number, private):
+    return "[private] PR" if private else f"{repo}#{number}"
 
 
 def main():
@@ -65,11 +73,12 @@ def main():
     commented = 0
     errors = 0
 
-    for repo in owned_repos(args.owner):
+    for repo, private in owned_repos(args.owner):
         try:
             prs = gh_ndjson(f"repos/{repo}/pulls?state=open&per_page=100")
         except Exception as exc:
-            print(f"skip repo {repo}: {exc}", file=sys.stderr)
+            detail = "" if private else f": {exc}"
+            print(f"skip repo {repo_label(repo, private)}{detail}", file=sys.stderr)
             errors += 1
             continue
         for pr in prs:
@@ -77,11 +86,12 @@ def main():
             if created < cutoff or created > newest:
                 continue
             number = pr["number"]
+            label = pr_label(repo, number, private)
             try:
                 if already_requested(repo, number):
                     continue
                 if args.dry_run:
-                    print(f"would comment: {repo}#{number} {pr.get('title', '')}")
+                    print(f"would comment: {label}")
                 else:
                     run_gh(
                         [
@@ -94,10 +104,11 @@ def main():
                             "@coderabbitai review",
                         ]
                     )
-                    print(f"commented: {repo}#{number} {pr.get('title', '')}")
+                    print(f"commented: {label}")
                 commented += 1
             except Exception as exc:
-                print(f"skip {repo}#{number}: {exc}", file=sys.stderr)
+                detail = "request failed" if private else str(exc)
+                print(f"skip {label}: {detail}", file=sys.stderr)
                 errors += 1
 
     label = "would-comment" if args.dry_run else "commented"
