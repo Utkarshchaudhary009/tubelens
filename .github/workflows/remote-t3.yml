@@ -1383,6 +1383,87 @@ jobs:
             fi
           fi
 
+          # A successful `tailscale funnel --bg` only confirms local configuration.
+          # Verify the PUBLIC ingress by querying public DNS and pinning curl to each
+          # advertised public IPv4 edge. This bypasses MagicDNS/self-routing.
+          # If Funnel still fails after one re-registration, let the existing
+          # Cloudflare Quick Tunnel fallback take over instead of publishing a dead URL.
+          if [ "$TUNNEL_KIND" = "tailscale-funnel" ]; then
+            funnel_public_probe() {
+              local host="$1"
+              local dns_json ips ip result rc failed=0
+
+              if dns_json="$(curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 \
+                "https://dns.google/resolve?name=${host}&type=A" 2>/dev/null)"; then
+                ips="$(printf '%s' "$dns_json" | python3 -c '
+          import ipaddress, json, sys
+          try:
+              data = json.load(sys.stdin)
+              for answer in data.get("Answer") or []:
+                  if answer.get("type") == 1:
+                      address = ipaddress.ip_address(answer.get("data", ""))
+                      if address.version == 4 and address.is_global:
+                          print(address)
+          except Exception:
+              pass
+          ' 2>/dev/null || true)"
+              else
+                ips=""
+              fi
+
+              if [ -z "$ips" ]; then
+                echo "Public DNS returned no global IPv4 A records for $host."
+                return 1
+              fi
+
+              echo "Public DNS A records for $host:"
+              printf '%s\\n' "$ips"
+              while IFS= read -r ip; do
+                [ -n "$ip" ] || continue
+                if result="$(curl --noproxy '*' -4 --resolve "${host}:443:${ip}" \
+                  --silent --show-error --output /dev/null \
+                  --write-out 'http_code=%{http_code} remote_ip=%{remote_ip} time_connect=%{time_connect}s time_tls=%{time_appconnect}s total=%{time_total}s' \
+                  --connect-timeout 6 --max-time 15 "https://${host}/" 2>&1)"; then
+                  rc=0
+                else
+                  rc=$?
+                fi
+                echo "public_edge_ipv4=$ip curl_exit=$rc $result"
+                if [ "$rc" -ne 0 ] || printf '%s' "$result" | grep -q 'http_code=000'; then
+                  failed=1
+                fi
+              done <<< "$ips"
+
+              return "$failed"
+            }
+
+            TS_PUBLIC_HOST="${TUNNEL_HOST#https://}"
+            TS_PUBLIC_HOST="${TS_PUBLIC_HOST%%/*}"
+            echo "Checking actual public Funnel ingress for $TS_PUBLIC_HOST..."
+            if funnel_public_probe "$TS_PUBLIC_HOST"; then
+              echo "Public Funnel ingress check passed."
+            else
+              echo "::warning::Funnel is configured but public ingress failed. Re-registering Funnel once."
+              sudo timeout 30 tailscale funnel reset 2>&1 || true
+              if sudo timeout 60 tailscale funnel --bg 3773; then
+                sleep 8
+                if funnel_public_probe "$TS_PUBLIC_HOST"; then
+                  echo "Public Funnel ingress recovered after re-registration."
+                else
+                  echo "::warning::Public Funnel ingress still fails; switching T3 to Cloudflare Quick Tunnel."
+                  sudo timeout 30 tailscale funnel reset 2>&1 || true
+                  TUNNEL_HOST=""
+                  TUNNEL_KIND=""
+                fi
+              else
+                echo "::warning::Funnel re-registration failed; switching T3 to Cloudflare Quick Tunnel."
+                sudo timeout 30 tailscale funnel reset 2>&1 || true
+                TUNNEL_HOST=""
+                TUNNEL_KIND=""
+              fi
+            fi
+          fi
+
           # Fallback: Quick Tunnels can be rate-limited (HTTP 429). Do not silently
           # continue into a save-and-self-chain cycle with no public endpoint.
           # Retry with increasing delays, and stop each failed cloudflared
