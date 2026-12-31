@@ -112,6 +112,14 @@
 # t3code-auth.tar.enc in the private t3code-auth-enc artifact (1d) AND
 # t3-t3code-<run_number>-<attempt> cache (restore-key prefix t3-t3code-).
 #
+# Tailscale TLS certificates + ACME account key (/var/lib/tailscale/certs/
+# acme-account.key.pem and matched *.ts.net.{crt,key}) are archived and
+# encrypted by scripts/t3-tailscale-certs.sh with TUNNEL_UPDATE_TOKEN ->
+# tailscale-certs.tar.enc in the private tailscale-certs-enc artifact (1d) AND
+# t3-tailscale-certs-<run_number> cache (restore-key prefix
+# t3-tailscale-certs-) so ephemeral runners reuse their 90-day cert instead of
+# hitting Let's Encrypt's 5-cert/168h exact-hostname rate limit.
+#
 # T3 SPEECH / TRANSCRIPTION & READ-ALOUD MODELS: T3 downloads local STT
 # weights (~699 MB), local TTS weights (~181 MB Kokoro + ~18 MB espeak data),
 # and the audio.cpp Linux runtime (~51 MB) into ~/.t3/userdata/speech/.
@@ -1171,6 +1179,28 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" restore
 
+      # Restore encrypted Tailscale TLS certs + ACME account key before
+      # tailscaled starts so Funnel/Serve reuse the cached 90-day cert instead
+      # of hitting Let's Encrypt's 5-cert/168h exact-hostname rate limit.
+      # Only tailscale-certs.tar.enc ever enters cache — never plaintext keys.
+      - name: Restore encrypted Tailscale certs (cache)
+        if: steps.handoff_guard.outputs.yield != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.tailscale-certs-restore/tailscale-certs.tar.enc
+          key: t3-tailscale-certs-${{ github.run_number }}
+          restore-keys: |
+            t3-tailscale-certs-
+
+      - name: Restore encrypted Tailscale certs
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-tailscale-certs.sh" restore
+
       # Best-effort recreate of t3 worktrees from the origin
       # backup/t3code/* branches saved by prior runs. Fail-open: missing
       # branches, fetch failures, or `git worktree add` errors just mean
@@ -1439,27 +1469,66 @@ jobs:
 
             TS_PUBLIC_HOST="${TUNNEL_HOST#https://}"
             TS_PUBLIC_HOST="${TS_PUBLIC_HOST%%/*}"
-            echo "Checking actual public Funnel ingress for $TS_PUBLIC_HOST..."
-            if funnel_public_probe "$TS_PUBLIC_HOST"; then
-              echo "Public Funnel ingress check passed."
-            else
-              echo "::warning::Funnel is configured but public ingress failed. Re-registering Funnel once."
+
+            # Check whether ACME already returned a 429 rate-limit error (fail
+            # fast instead of waiting/resetting) or wait up to 60s for a fresh
+            # runner's dns-01 cert issuance to finish before probing/resetting.
+            tailscale_acme_rate_limited() {
+              command -v journalctl >/dev/null 2>&1 || return 1
+              sudo journalctl -u tailscaled --no-pager -n 120 2>/dev/null \
+                | grep -qiE 'acme:error:rateLimited|too many certificates.*already issued'
+            }
+
+            TS_CERT_FILE="/var/lib/tailscale/certs/${TS_PUBLIC_HOST}.crt"
+            TS_RATE_LIMITED=0
+            if ! sudo test -s "$TS_CERT_FILE" 2>/dev/null; then
+              echo "No cached TLS cert for $TS_PUBLIC_HOST yet; waiting up to 60s for ACME issuance..."
+              for _w in $(seq 1 12); do
+                if sudo test -s "$TS_CERT_FILE" 2>/dev/null; then
+                  echo "TLS cert for $TS_PUBLIC_HOST is ready."
+                  break
+                fi
+                if tailscale_acme_rate_limited; then
+                  TS_RATE_LIMITED=1
+                  break
+                fi
+                sleep 5
+              done
+            fi
+
+            if [ "$TS_RATE_LIMITED" -eq 1 ]; then
+              echo "::warning::Tailscale ACME hit Let's Encrypt rate limit (HTTP 429) for $TS_PUBLIC_HOST; failing over immediately to Cloudflare Quick Tunnel."
               sudo timeout 30 tailscale funnel reset 2>&1 || true
-              if sudo timeout 60 tailscale funnel --bg 3773; then
-                sleep 8
-                if funnel_public_probe "$TS_PUBLIC_HOST"; then
-                  echo "Public Funnel ingress recovered after re-registration."
+              TUNNEL_HOST=""
+              TUNNEL_KIND=""
+            else
+              echo "Checking actual public Funnel ingress for $TS_PUBLIC_HOST..."
+              if funnel_public_probe "$TS_PUBLIC_HOST"; then
+                echo "Public Funnel ingress check passed."
+              elif tailscale_acme_rate_limited; then
+                echo "::warning::Tailscale ACME hit Let's Encrypt rate limit (HTTP 429) for $TS_PUBLIC_HOST; failing over immediately to Cloudflare Quick Tunnel."
+                sudo timeout 30 tailscale funnel reset 2>&1 || true
+                TUNNEL_HOST=""
+                TUNNEL_KIND=""
+              else
+                echo "::warning::Funnel is configured but public ingress failed. Re-registering Funnel once."
+                sudo timeout 30 tailscale funnel reset 2>&1 || true
+                if sudo timeout 60 tailscale funnel --bg 3773; then
+                  sleep 12
+                  if funnel_public_probe "$TS_PUBLIC_HOST"; then
+                    echo "Public Funnel ingress recovered after re-registration."
+                  else
+                    echo "::warning::Public Funnel ingress still fails; switching T3 to Cloudflare Quick Tunnel."
+                    sudo timeout 30 tailscale funnel reset 2>&1 || true
+                    TUNNEL_HOST=""
+                    TUNNEL_KIND=""
+                  fi
                 else
-                  echo "::warning::Public Funnel ingress still fails; switching T3 to Cloudflare Quick Tunnel."
+                  echo "::warning::Funnel re-registration failed; switching T3 to Cloudflare Quick Tunnel."
                   sudo timeout 30 tailscale funnel reset 2>&1 || true
                   TUNNEL_HOST=""
                   TUNNEL_KIND=""
                 fi
-              else
-                echo "::warning::Funnel re-registration failed; switching T3 to Cloudflare Quick Tunnel."
-                sudo timeout 30 tailscale funnel reset 2>&1 || true
-                TUNNEL_HOST=""
-                TUNNEL_KIND=""
               fi
             fi
           fi
@@ -1735,6 +1804,16 @@ jobs:
             echo "--- 7. Tailscale Serve configuration ---"
             sudo timeout 12 tailscale serve status 2>&1
             echo "serve_status_exit=$?"
+
+            echo
+            echo "--- 8. Tailscale cert/ACME journal summary (safe filtered lines) ---"
+            if command -v journalctl >/dev/null 2>&1; then
+              sudo journalctl -u tailscaled --no-pager -n 200 2>&1 \
+                | grep -iE 'acme|cert\(|rateLimited|429|ingress|funnel|invalid-packet-filter|tls-cert-pending|TLS handshake' \
+                | tail -n 40 || echo "No matching cert/ACME journal lines."
+            else
+              echo "journalctl unavailable"
+            fi
           else
             echo "tailscale CLI is not installed; tunnel_kind=$TUNNEL_KIND"
           fi
@@ -1965,7 +2044,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!tailscale-certs.tar.enc' ':!.tailscale-certs-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -2448,6 +2527,33 @@ jobs:
         with:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
           key: t3-browser-${{ github.run_number }}
+
+      # Persist validated, non-expired Tailscale TLS certs + ACME account key
+      # encrypted with TUNNEL_UPDATE_TOKEN so ephemeral runners reuse their
+      # 90-day cert. Skips (preserving prior backups) when no valid pair exists.
+      - name: Save encrypted Tailscale certs
+        id: tailscale_certs_enc
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-tailscale-certs.sh" backup
+
+      - name: Upload encrypted Tailscale certs (private)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.tailscale_certs_enc.outputs.artifact_have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscale-certs-enc
+          path: tailscale-certs.tar.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted Tailscale certs to cache
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.tailscale_certs_enc.outputs.cache_have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.tailscale-certs-restore/tailscale-certs.tar.enc
+          key: t3-tailscale-certs-${{ github.run_number }}
       # Keep Actions storage bounded by pruning superseded backup generations
       # (never by age: the newest copy per stream+branch survives even if it is
       # months old). Skips when another remote-t3 run is active so we never
