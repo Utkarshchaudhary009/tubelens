@@ -786,6 +786,8 @@ jobs:
         run: |
           if command -v t3 >/dev/null 2>&1; then
             timeout 30 t3 connect status || echo "::warning::t3 connect status failed (fail-open)."
+          else
+            echo "::warning::t3 CLI not found; skipping T3 Connect status check."
           fi
           exit 0
 

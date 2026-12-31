@@ -6,9 +6,10 @@
 # Archives ONLY:
 #   - ~/.t3/userdata/secrets/issue-tracker-<id>-token.bin
 #       (e.g. Linear token: issue-tracker-bGluZWFy-token.bin)
-#   - ~/.t3/userdata/secrets/cloud-*.bin (exact allowlist: CLI OAuth/desired
-#       link, keypair, relay/endpoint config, mint key, publish flags; never
-#       cloud-mint-nonce-* / cloud-health-nonce-* / *-jti-* replay markers)
+#   - ~/.t3/userdata/secrets/cloud-*.bin (durable credentials, identity
+#       keypair, relay/endpoint config, mint key, and publish/webhook prefs;
+#       excludes transient markers like cloud-cli-link-requested,
+#       cloud-link-revoked, cloud-host-request, pending removals, nonce/jti)
 #   - ~/.t3/userdata/secrets/server-signing-key.bin
 #   - ~/.t3/caches/acp-auth-<64hex>.json
 #       (ONLY entries with {"binding": "<non-empty>", "authenticated": true})
@@ -104,7 +105,6 @@ tracker_re = re.compile(r"^\.t3/userdata/secrets/issue-tracker-[A-Za-z0-9_-]+-to
 acp_re = re.compile(r"^\.t3/caches/acp-auth-[0-9a-f]{64}\.json$")
 connect_secret_files = {
     ".t3/userdata/secrets/cloud-cli-desired-link.bin",
-    ".t3/userdata/secrets/cloud-cli-link-requested.bin",
     ".t3/userdata/secrets/cloud-cli-oauth-token.bin",
     ".t3/userdata/secrets/cloud-link-ed25519-key-pair.bin",
     ".t3/userdata/secrets/cloud-link-ed25519-private-key.bin",
@@ -118,10 +118,7 @@ connect_secret_files = {
     ".t3/userdata/secrets/cloud-mint-ed25519-public-key.bin",
     ".t3/userdata/secrets/cloud-mint-key-manifest.bin",
     ".t3/userdata/secrets/cloud-publish-agent-activity.bin",
-    ".t3/userdata/secrets/cloud-agent-activity-pending-removals.bin",
     ".t3/userdata/secrets/cloud-hold-webhooks-while-offline.bin",
-    ".t3/userdata/secrets/cloud-link-revoked.bin",
-    ".t3/userdata/secrets/cloud-host-request.bin",
     ".t3/userdata/secrets/server-signing-key.bin",
 }
 
@@ -152,15 +149,24 @@ if os.path.isdir(secrets_dir) and not os.path.islink(secrets_dir):
             continue
         full = os.path.join(home, rel)
         if not is_safe_regular(full):
+            if rel in connect_secret_files:
+                print(f"error: unsafe T3 Connect secret path {rel}; aborting save to preserve prior complete backup.")
+                sys.exit(2)
             print(f"warning: skipping unsafe T3 Code secret path: {rel}")
             continue
         try:
             with open(full, "rb") as f:
                 payload = f.read(max_member + 1)
         except OSError:
+            if rel in connect_secret_files:
+                print(f"error: unreadable T3 Connect secret {rel}; aborting save to preserve prior complete backup.")
+                sys.exit(2)
             print(f"warning: skipping unreadable T3 Code secret: {rel}")
             continue
         if not payload or len(payload) > max_member:
+            if rel in connect_secret_files:
+                print(f"error: empty/oversized T3 Connect secret {rel}; aborting save to preserve prior complete backup.")
+                sys.exit(2)
             print(f"warning: skipping empty/oversized T3 Code secret: {rel}")
             continue
         total += len(payload)
@@ -282,7 +288,6 @@ tracker_re = re.compile(r"^\.t3/userdata/secrets/issue-tracker-[A-Za-z0-9_-]+-to
 acp_re = re.compile(r"^\.t3/caches/acp-auth-[0-9a-f]{64}\.json$")
 connect_secret_files = {
     ".t3/userdata/secrets/cloud-cli-desired-link.bin",
-    ".t3/userdata/secrets/cloud-cli-link-requested.bin",
     ".t3/userdata/secrets/cloud-cli-oauth-token.bin",
     ".t3/userdata/secrets/cloud-link-ed25519-key-pair.bin",
     ".t3/userdata/secrets/cloud-link-ed25519-private-key.bin",
@@ -296,10 +301,7 @@ connect_secret_files = {
     ".t3/userdata/secrets/cloud-mint-ed25519-public-key.bin",
     ".t3/userdata/secrets/cloud-mint-key-manifest.bin",
     ".t3/userdata/secrets/cloud-publish-agent-activity.bin",
-    ".t3/userdata/secrets/cloud-agent-activity-pending-removals.bin",
     ".t3/userdata/secrets/cloud-hold-webhooks-while-offline.bin",
-    ".t3/userdata/secrets/cloud-link-revoked.bin",
-    ".t3/userdata/secrets/cloud-host-request.bin",
     ".t3/userdata/secrets/server-signing-key.bin",
 }
 
