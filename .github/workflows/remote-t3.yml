@@ -1574,8 +1574,8 @@ jobs:
       - name: Diagnose T3 listener and tunnel path
         if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
         env:
-          TUNNEL_HOST: ${ steps.tunnel.outputs.host }
-          TUNNEL_KIND: ${ steps.tunnel.outputs.kind }
+          TUNNEL_HOST: ${{ steps.tunnel.outputs.host }}
+          TUNNEL_KIND: ${{ steps.tunnel.outputs.kind }}
         shell: bash
         run: |
           # Capture evidence without taking down an otherwise healthy session.
