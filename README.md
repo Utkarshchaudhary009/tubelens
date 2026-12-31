@@ -1,36 +1,62 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# tubelens
 
-## Getting Started
+API-first YouTube data API built with Next.js Route Handlers, `youtubei.js`, Drizzle ORM, Neon Postgres, Upstash Redis, Clerk, and OpenTelemetry.
 
-First, run the development server:
+Developer documentation lives in `docs/`.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## API surface
+
+Routes live under `/api/v1` (`src/app/api/v1/`), with an OpenAPI schema endpoint at `/api/v1/openapi.json`:
+
+- Videos (`videos/[id]`, `audio`, `captions`, `combined`, `comments`, `dearrow`, `dislikes`, `lyrics`, `radio`, `related`, `sponsors`, `transcript`)
+- Channels (`channels/[id]`, `playlists`, `rss`, `shorts`, `streams`, `videos`)
+- Playlists and mixes (`playlists/[id]`, `playlists/[id]/items`, `mixes/[id]`)
+- Search and discovery (`search`, `search/suggestions`, `resolve`, `batch`, `hashtags/[tag]`, `feed/gaming`, `feed/live`, `feed/shorts`, `music/charts`, `music/search`, `artists/[id]`)
+- Platform and admin (`health`, `me`, `quota`, `instances`, `decide`, `jev`, `thumbnails`, `tunnel-url`, `admin/keys`, `admin/users`)
+
+Companion services also live in `afterlife/` (Python API with its own README) and `pybookapi/`.
+
+## Stack
+
+- Next.js 16 and React 19
+- `youtubei.js` 18
+- Drizzle ORM with `@neondatabase/serverless` (pooled runtime URL and direct migration URL)
+- Upstash Redis for caching and rate limiting
+- Clerk for authentication
+- Vercel Blob for tunnel pointer storage
+- `@vercel/otel` and `@opentelemetry/api` for optional Datadog OTLP tracing
+- Biome for linting and formatting, Bun for runtime and tests
+
+## Environment variables
+
+Copy `.env.example` to `.env` and fill in values for your environment.
+
+- `DATABASE_URL` (pooled Neon connection string for runtime queries)
+- `DATABASE_DIRECT_URL` (direct Neon connection string for `bun run db:migrate`)
+- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`
+- `BLOB_READ_WRITE_TOKEN` and `TUNNEL_UPDATE_TOKEN` (for tunnel pointer endpoints)
+- `DATADOG_API_KEY`, `DD_SITE`, `DD_SERVICE`, `DD_ENV`, `DD_VERSION`, and `OTEL_EXPORTER_OTLP_ENDPOINT` (optional tracing)
+
+## Local development
+
+```sh
+bun install --frozen-lockfile
+bun run db:migrate
+bun run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Checks
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+These match `.github/workflows/unit-test.yml`:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```sh
+bun run lint
+bunx tsc --noEmit
+bun test
+bun run build
+```
 
-## Learn More
+Other scripts in `package.json`:
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- `bun run format` formats files with Biome.
+- `bun run db:generate` generates Drizzle migrations.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Print how much time is left on the current T3 GitHub Actions runner.
 # Reads ~/.t3/userdata/runner-status.json (written by remote-t3.yml and
-# remote-t3-worker.yml). Falls back to `t3 serve` process uptime when running
+# remote-t3-space.yml). Falls back to `t3 serve` process uptime when running
 # on an older runner without runner-status.json.
 #
 # Usage:
@@ -84,8 +84,8 @@ if data is None:
             print("Could not find runner-status.json or a running `t3 serve` process.")
         sys.exit(1)
 
-    max_seconds = 5400
-    prewarm_seconds = 5040
+    max_seconds = 18000
+    prewarm_seconds = 17640
     started = now - elapsed
     data = {
         "role": "primary",

@@ -19,8 +19,8 @@ import { readBoundedJson } from "./validate";
  * `/pair#token=` URL posted by the remote-t3 workflow — the fragment carries
  * the token so /dev/t3 can auto-pair); `t3-phone` = second single-use T3
  * pairing URL for mobile devices (auto-selected on mobile User-Agents or via
- * /dev/t3?device=phone); `t3-worker` = optional on-demand extra RAM/UI-test
- * worker runner published by remote-t3-worker.yml (/dev/t3?device=worker);
+ * /dev/t3?device=phone); `t3-space` = optional on-demand extra RAM/UI-test
+ * Space runner published by remote-t3-space.yml (/dev/t3?device=space);
  * `transcript` = throwaway tts-test helper (speak/transcript server published
  * by the tts-tunnel-test workflow); `decision` = throwaway decision-model
  * helper (Ollama + Qwen3-0.6B published by the decision-tunnel-test workflow);
@@ -35,7 +35,7 @@ import { readBoundedJson } from "./validate";
 export const tunnelSlotSchema = z.enum([
   "t3",
   "t3-phone",
-  "t3-worker",
+  "t3-space",
   "transcript",
   "decision",
   "afterlife",
@@ -49,21 +49,21 @@ const MOBILE_UA_RE = /\b(Android|iPhone|iPad|iPod|Mobile)\b/i;
 /** Pick which T3 pairing slot `/dev/t3` should open for a request.
  * Explicit `?device=` overrides User-Agent detection:
  * - `phone` → `t3-phone`
- * - `worker` → `t3-worker`
+ * - `space` → `t3-space`
  * - `laptop` → `t3`
  * When omitted, mobile User-Agents try `t3-phone` first with fallback to `t3`
  * so phones seamlessly work during rollout or if only one token published. */
 export function selectDevT3Slot(
   deviceParam: string | string[] | undefined,
   userAgent: string | null | undefined,
-): { slot: "t3" | "t3-phone" | "t3-worker"; fallback?: "t3" } {
+): { slot: "t3" | "t3-phone" | "t3-space"; fallback?: "t3" } {
   const raw = Array.isArray(deviceParam) ? deviceParam[0] : deviceParam;
   const device = raw?.trim().toLowerCase();
   if (device === "phone") {
     return { slot: "t3-phone" };
   }
-  if (device === "worker") {
-    return { slot: "t3-worker" };
+  if (device === "space") {
+    return { slot: "t3-space" };
   }
   if (device === "laptop") {
     return { slot: "t3" };
@@ -124,28 +124,55 @@ export function tunnelBlobPath(slot: TunnelSlot): string {
 // TUNNEL_URL_RE lives in ./tunnel-cache so the cache/env layer enforces the
 // same pin the publisher validates (single definition, no drift).
 
-/** Full T3 pairing URLs: a quick-tunnel host plus the `/pair#token=`
- * fragment (the fragment is the auto-pair credential — the bare tunnel root
- * lands on manual token entry instead). /dev/t3 only redirects to URLs
- * matching this; anything else falls back to the holding page. */
-const T3_PAIRING_URL_RE =
-  /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.trycloudflare\.com(?::\d{1,5})?\/pair#token=\S+$/;
+const TAILSCALE_URL_RE =
+  /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net(?::\d{1,5})?(?:\/.*)?$/;
 
-/** True only for full `https://*.trycloudflare.com/pair#token=…` URLs. */
+export function isT3Slot(slot: TunnelSlot | undefined): boolean {
+  return slot === "t3" || slot === "t3-phone" || slot === "t3-space";
+}
+
+function isAllowedTunnelUrl(url: string, slot?: TunnelSlot): boolean {
+  return (
+    TUNNEL_URL_RE.test(url) || (isT3Slot(slot) && TAILSCALE_URL_RE.test(url))
+  );
+}
+
+/** Full T3 pairing URLs: a quick-tunnel or Tailscale (`*.ts.net`) host plus
+ * the `/pair#token=` fragment (the fragment is the auto-pair credential — the
+ * bare tunnel root lands on manual token entry instead). /dev/t3 only redirects
+ * to URLs matching this; anything else falls back to the holding page. */
+const T3_PAIRING_URL_RE =
+  /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.trycloudflare\.com|\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net)(?::\d{1,5})?\/pair#token=\S+$/;
+
+/** True only for full `https://*.trycloudflare.com/pair#token=…` or
+ * `https://<machine>.<tailnet>.ts.net/pair#token=…` URLs. */
 export function isT3PairingUrl(url: unknown): url is string {
   return typeof url === "string" && T3_PAIRING_URL_RE.test(url);
 }
 
-export const tunnelUrlBodySchema = z.object({
+const baseTunnelUrlBodySchema = z.object({
   name: tunnelSlotSchema,
   url: z
     .string()
     .trim()
     .min(1, "url must not be empty.")
-    .max(500, "url must be at most 500 characters.")
-    .regex(TUNNEL_URL_RE, "url must be an https://*.trycloudflare.com URL."),
+    .max(500, "url must be at most 500 characters."),
   runId: z.string().trim().min(1).max(200).optional(),
 });
+
+export const tunnelUrlBodySchema = baseTunnelUrlBodySchema.superRefine(
+  (data, ctx) => {
+    if (!isAllowedTunnelUrl(data.url, data.name)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["url"],
+        message: isT3Slot(data.name)
+          ? "url must be an https://*.trycloudflare.com or https://<machine>.<tailnet>.ts.net URL."
+          : "url must be an https://*.trycloudflare.com URL.",
+      });
+    }
+  },
+);
 
 export interface TunnelRecord {
   url: string;
@@ -154,15 +181,18 @@ export interface TunnelRecord {
 }
 
 const storedTunnelSchema = z.object({
-  url: z.string().regex(TUNNEL_URL_RE),
+  url: z.string().min(1),
   runId: z.string().default(""),
   updatedAt: z.string().min(1),
 });
 
 /** Lenient read-back: valid records pass through, anything else is "none". */
-export function parseStoredTunnel(json: unknown): TunnelRecord | null {
+export function parseStoredTunnel(
+  json: unknown,
+  slot?: TunnelSlot,
+): TunnelRecord | null {
   const parsed = storedTunnelSchema.safeParse(json);
-  if (!parsed.success) {
+  if (!parsed.success || !isAllowedTunnelUrl(parsed.data.url, slot)) {
     return null;
   }
   return {
@@ -244,7 +274,7 @@ export async function handleTunnelGet(req: NextRequest, deps: TunnelDeps) {
  * (bare GET/?name=nope must be 400, never a 200 null). */
 export function resolveSlot(
   raw: unknown,
-  hint = "Pass ?name=t3, ?name=t3-phone, ?name=t3-worker, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser — e.g. GET /api/v1/tunnel-url?name=t3.",
+  hint = "Pass ?name=t3, ?name=t3-phone, ?name=t3-space, ?name=transcript, ?name=decision, ?name=afterlife, ?name=pybook, or ?name=my-browser — e.g. GET /api/v1/tunnel-url?name=t3.",
 ):
   | { ok: true; slot: TunnelSlot }
   | {
@@ -311,19 +341,25 @@ export async function handleTunnelWrite(req: NextRequest, deps: TunnelDeps) {
       : undefined;
   const slot = resolveSlot(
     bodyName === undefined ? req.nextUrl.searchParams.get("name") : bodyName,
-    "Send {name: 't3'|'t3-phone'|'t3-worker'|'transcript'|'decision'|'afterlife'|'pybook'|'my-browser'} in the JSON body (or as ?name=) — those are the only tunnel slots.",
+    "Send {name: 't3'|'t3-phone'|'t3-space'|'transcript'|'decision'|'afterlife'|'pybook'|'my-browser'} in the JSON body (or as ?name=) — those are the only tunnel slots.",
   );
   if (!slot.ok) {
     return errorResponse(requestId, slot.error);
   }
-  const parsed = tunnelUrlBodySchema.omit({ name: true }).safeParse(raw);
+  const candidate =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? { ...(raw as Record<string, unknown>), name: slot.slot }
+      : raw;
+  const parsed = tunnelUrlBodySchema.safeParse(candidate);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
     const isUrl = first?.path[0] === "url";
     return errorResponse(requestId, {
       code: isUrl ? "invalid_tunnel_url" : "invalid_body",
       message: first?.message ?? "Request body is invalid.",
-      hint: 'Send JSON like {"name": "t3", "url": "https://<name>.trycloudflare.com", "runId": "123"} — url must be an https quick-tunnel URL.',
+      hint: isT3Slot(slot.slot)
+        ? 'Send JSON like {"name": "t3", "url": "https://<name>.trycloudflare.com" (or "https://<machine>.<tailnet>.ts.net"), "runId": "123"}.'
+        : 'Send JSON like {"name": "t3", "url": "https://<name>.trycloudflare.com", "runId": "123"} — url must be an https quick-tunnel URL.',
       status: 400,
     });
   }

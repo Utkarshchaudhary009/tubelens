@@ -63,10 +63,10 @@ function deps(overrides?: Partial<TunnelDeps>): TunnelDeps {
 }
 
 describe("tunnel slots", () => {
-  test("only t3, t3-phone, t3-worker, transcript, decision, afterlife, pybook, and my-browser are valid", () => {
+  test("only t3, t3-phone, t3-space, transcript, decision, afterlife, pybook, and my-browser are valid", () => {
     expect(tunnelSlotSchema.safeParse("t3").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("t3-phone").success).toBe(true);
-    expect(tunnelSlotSchema.safeParse("t3-worker").success).toBe(true);
+    expect(tunnelSlotSchema.safeParse("t3-space").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("transcript").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("decision").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("afterlife").success).toBe(true);
@@ -74,13 +74,14 @@ describe("tunnel slots", () => {
     expect(tunnelSlotSchema.safeParse("my-browser").success).toBe(true);
     expect(tunnelSlotSchema.safeParse("").success).toBe(false);
     expect(tunnelSlotSchema.safeParse("tts").success).toBe(false);
+    expect(tunnelSlotSchema.safeParse("t3-worker").success).toBe(false);
     expect(tunnelSlotSchema.safeParse(undefined).success).toBe(false);
   });
 
   test("each slot maps to its own blob path", () => {
     expect(tunnelBlobPath("t3")).toBe("tunnel-url-t3.json");
     expect(tunnelBlobPath("t3-phone")).toBe("tunnel-url-t3-phone.json");
-    expect(tunnelBlobPath("t3-worker")).toBe("tunnel-url-t3-worker.json");
+    expect(tunnelBlobPath("t3-space")).toBe("tunnel-url-t3-space.json");
     expect(tunnelBlobPath("transcript")).toBe("tunnel-url-transcript.json");
     expect(tunnelBlobPath("decision")).toBe("tunnel-url-decision.json");
     expect(tunnelBlobPath("afterlife")).toBe("tunnel-url-afterlife.json");
@@ -98,7 +99,7 @@ describe("selectDevT3Slot", () => {
   test("explicit ?device= overrides User-Agent", () => {
     expect(selectDevT3Slot("phone", desktopUA)).toEqual({ slot: "t3-phone" });
     expect(selectDevT3Slot("laptop", androidUA)).toEqual({ slot: "t3" });
-    expect(selectDevT3Slot("worker", desktopUA)).toEqual({ slot: "t3-worker" });
+    expect(selectDevT3Slot("space", desktopUA)).toEqual({ slot: "t3-space" });
     expect(selectDevT3Slot(["phone", "laptop"], desktopUA)).toEqual({
       slot: "t3-phone",
     });
@@ -229,11 +230,37 @@ describe("tunnelUrlBodySchema", () => {
       "https://example.com",
       "https://trycloudflare.com.evil.com",
       "https://abc.trycloudflare.com.evil.com",
+      "http://t3-runner.tail12345.ts.net",
+      "https://t3.ts.net",
+      "https://-bad.tail12345.ts.net",
+      "https://t3-runner.tail12345.ts.net.evil.com",
+      "https://t3-runner.tail12345.ts.net@evil.com/pair#token=ABC234",
+      "https://a.b.c.ts.net",
       "not a url",
     ]) {
       expect(tunnelUrlBodySchema.safeParse({ name: "t3", url }).success).toBe(
         false,
       );
+    }
+  });
+
+  test("accepts Tailscale ts.net URLs only for T3 slots", () => {
+    const tsUrl = "https://t3-runner.tail12345.ts.net";
+    for (const slot of ["t3", "t3-phone", "t3-space"] as const) {
+      expect(
+        tunnelUrlBodySchema.safeParse({ name: slot, url: tsUrl }).success,
+      ).toBe(true);
+    }
+    for (const slot of [
+      "transcript",
+      "decision",
+      "afterlife",
+      "pybook",
+      "my-browser",
+    ] as const) {
+      expect(
+        tunnelUrlBodySchema.safeParse({ name: slot, url: tsUrl }).success,
+      ).toBe(false);
     }
   });
 });
@@ -378,6 +405,34 @@ describe("handleTunnelWrite", () => {
     expect(body.warnings).toEqual([]);
     expect(saved?.url).toBe(URL);
     expect(savedSlot).toBe("t3");
+  });
+
+  test("accepts ts.net on t3 slot and rejects it on non-T3 slots", async () => {
+    const tsUrl = "https://t3-runner.tail12345.ts.net/pair#token=ABC234";
+    const okRes = await handleTunnelWrite(
+      writeReq({ name: "t3", url: tsUrl }, "Bearer secret-token"),
+      deps(),
+    );
+    expect(okRes.status).toBe(200);
+    const badRes = await handleTunnelWrite(
+      writeReq({ name: "transcript", url: tsUrl }, "Bearer secret-token"),
+      deps(),
+    );
+    expect(badRes.status).toBe(400);
+    const body = (await badRes.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("invalid_tunnel_url");
+    const badQueryRes = await handleTunnelWrite(
+      writeReq(
+        { url: tsUrl },
+        "Bearer secret-token",
+        undefined,
+        "?name=transcript",
+      ),
+      deps(),
+    );
+    expect(badQueryRes.status).toBe(400);
+    const qBody = (await badQueryRes.json()) as { error: { code: string } };
+    expect(qBody.error.code).toBe("invalid_tunnel_url");
   });
 
   test("calls onSaved after a successful write", async () => {
@@ -525,19 +580,41 @@ describe("parseStoredTunnel", () => {
     expect(parseStoredTunnel({ url: "https://example.com" })).toBeNull();
     expect(parseStoredTunnel({})).toBeNull();
   });
+
+  test("accepts stored Tailscale ts.net records only for T3 slots", () => {
+    const rec = {
+      url: "https://t3-runner.tail12345.ts.net/pair#token=ABC234",
+      runId: "99",
+      updatedAt: "2026-09-14T00:00:00Z",
+    };
+    expect(parseStoredTunnel(rec, "t3")).toEqual(rec);
+    expect(parseStoredTunnel(rec, "t3-phone")).toEqual(rec);
+    expect(parseStoredTunnel(rec, "t3-space")).toEqual(rec);
+    expect(parseStoredTunnel(rec, "transcript")).toBeNull();
+    expect(parseStoredTunnel(rec)).toBeNull();
+  });
 });
 
 describe("isT3PairingUrl", () => {
-  test("accepts only full quick-tunnel /pair#token= URLs", () => {
+  test("accepts full quick-tunnel and Tailscale /pair#token= URLs", () => {
     expect(
       isT3PairingUrl(
         "https://bright-fox-123.trycloudflare.com/pair#token=ABC234",
       ),
     ).toBe(true);
+    expect(
+      isT3PairingUrl("https://t3-runner.tail12345.ts.net/pair#token=ABC234"),
+    ).toBe(true);
     for (const bad of [
       "https://bright-fox-123.trycloudflare.com", // bare tunnel root: manual token entry, not auto-pair
       "https://bright-fox-123.trycloudflare.com/pair", // missing fragment
       "https://bright-fox-123.trycloudflare.com/pair#token=", // empty token
+      "https://t3-runner.tail12345.ts.net", // bare Tailscale root: manual token entry
+      "https://t3.ts.net/pair#token=ABC234", // single-label ts.net
+      "https://-bad.tail12345.ts.net/pair#token=ABC234", // leading hyphen
+      "https://t3-runner.tail12345.ts.net.evil.com/pair#token=ABC234", // suffix spoof
+      "https://t3-runner.tail12345.ts.net@evil.com/pair#token=ABC234", // userinfo spoof
+      "http://t3-runner.tail12345.ts.net/pair#token=ABC234", // not https
       "https://example.com/pair#token=ABC234", // wrong host
       "http://bright-fox-123.trycloudflare.com/pair#token=ABC234", // not https
       "",
@@ -554,7 +631,7 @@ describe("resolveSlot", () => {
   test("maps all named slots, rejects missing/unknown (no default)", () => {
     expect(resolveSlot("t3")).toEqual({ ok: true, slot: "t3" });
     expect(resolveSlot("t3-phone")).toEqual({ ok: true, slot: "t3-phone" });
-    expect(resolveSlot("t3-worker")).toEqual({ ok: true, slot: "t3-worker" });
+    expect(resolveSlot("t3-space")).toEqual({ ok: true, slot: "t3-space" });
     expect(resolveSlot("transcript")).toEqual({ ok: true, slot: "transcript" });
     expect(resolveSlot("decision")).toEqual({ ok: true, slot: "decision" });
     expect(resolveSlot("afterlife")).toEqual({ ok: true, slot: "afterlife" });
@@ -576,6 +653,12 @@ describe("resolveSlot", () => {
     if (!bad.ok) {
       expect(bad.error.code).toBe("invalid_name");
       expect(bad.error.status).toBe(400);
+    }
+    const legacy = resolveSlot("t3-worker");
+    expect(legacy.ok).toBe(false);
+    if (!legacy.ok) {
+      expect(legacy.error.code).toBe("invalid_name");
+      expect(legacy.error.status).toBe(400);
     }
   });
 });

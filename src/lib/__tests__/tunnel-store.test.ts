@@ -40,7 +40,7 @@ describe("tunnel-store", () => {
   test("namespaces pointer keys per slot", () => {
     expect(tunnelRedisKey("t3")).toBe("tunnel-url:t3");
     expect(tunnelRedisKey("t3-phone")).toBe("tunnel-url:t3-phone");
-    expect(tunnelRedisKey("t3-worker")).toBe("tunnel-url:t3-worker");
+    expect(tunnelRedisKey("t3-space")).toBe("tunnel-url:t3-space");
     expect(tunnelRedisKey("afterlife")).toBe("tunnel-url:afterlife");
     expect(tunnelRedisKey("my-browser")).toBe("tunnel-url:my-browser");
   });
@@ -80,5 +80,20 @@ describe("tunnel-store", () => {
     expect(parseTunnelRecordValue("{not json")).toBeNull();
     expect(parseTunnelRecordValue({ url: "nope" })).toBeNull();
     expect(parseTunnelRecordValue(null)).toBeNull();
+  });
+
+  test("accepts Tailscale ts.net records only for T3 slots", () => {
+    const tsRecord = {
+      url: "https://t3-runner.tail12345.ts.net/pair#token=ABC234",
+      runId: "456",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    expect(parseTunnelRecordValue(JSON.stringify(tsRecord), "t3")).toEqual(
+      tsRecord,
+    );
+    expect(parseTunnelRecordValue(tsRecord, "t3-phone")).toEqual(tsRecord);
+    expect(parseTunnelRecordValue(tsRecord, "t3-space")).toEqual(tsRecord);
+    expect(parseTunnelRecordValue(tsRecord, "transcript")).toBeNull();
+    expect(parseTunnelRecordValue(tsRecord)).toBeNull();
   });
 });
