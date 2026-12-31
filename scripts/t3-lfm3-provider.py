@@ -111,57 +111,78 @@ def configure_opencode(base_url, model, model_ref):
     config_dir = os.path.expanduser("~/.config/opencode")
     json_path = os.path.join(config_dir, "opencode.json")
     jsonc_path = os.path.join(config_dir, "opencode.jsonc")
-    config_path = json_path if os.path.exists(json_path) or not os.path.exists(jsonc_path) else jsonc_path
-    if os.path.exists(config_path):
-        try:
-            cfg = load_json(config_path)
-        except Exception as exc:
-            print(f"::warning::t3-lfm3: could not parse {config_path} ({exc}); leaving it untouched")
-            return False
-    else:
-        cfg = {}
+    paths = []
+    if os.path.exists(json_path):
+        paths.append(json_path)
+    if os.path.exists(jsonc_path):
+        paths.append(jsonc_path)
+    if not paths:
+        paths.append(json_path)
 
-    providers = cfg.get("providers")
-    if not isinstance(providers, dict):
-        providers = {}
-        cfg["providers"] = providers
-    provider = providers.get("lfm3")
-    if not isinstance(provider, dict):
-        provider = {}
-        providers["lfm3"] = provider
-    provider["name"] = "LFM3 (Tailscale)"
-    env_vars = provider.get("env")
-    if not isinstance(env_vars, list):
-        env_vars = []
-    if "OLLAMA_API_KEY" not in env_vars:
-        env_vars.append("OLLAMA_API_KEY")
-    provider["env"] = env_vars
-    provider["package"] = "@opencode/ai/providers/openai-compatible"
-    settings = provider.get("settings")
-    if not isinstance(settings, dict):
-        settings = {}
-        provider["settings"] = settings
-    settings["baseURL"] = base_url
-    settings.pop("apiKey", None)
-    models = provider.get("models")
-    if not isinstance(models, dict):
-        models = {}
-        provider["models"] = models
-    model_cfg = models.get(model)
-    if not isinstance(model_cfg, dict):
-        model_cfg = {}
-        models[model] = model_cfg
-    model_cfg["name"] = "LFM3 Omni 2B"
-    model_cfg["capabilities"] = {
-        "tools": True,
-        "input": ["text", "image"],
-        "output": ["text"],
-    }
-    model_cfg["limit"] = {"context": 32768, "output": 4096}
-    if not isinstance(cfg.get("model"), str) or not cfg["model"].strip():
-        cfg["model"] = model_ref
-    write_json_atomic(config_path, cfg)
-    print(f"t3-lfm3: configured OpenCode provider lfm3 ({model_ref}) in {config_path}")
+    configs = []
+    for config_path in paths:
+        if not os.path.exists(config_path):
+            configs.append((config_path, {}))
+            continue
+        try:
+            configs.append((config_path, load_json(config_path)))
+        except (OSError, ValueError) as exc:
+            print(f"::warning::t3-lfm3: could not read/parse {config_path} ({exc}); leaving OpenCode config untouched")
+            return False
+
+    existing_models = []
+    for _, cfg in configs:
+        current_model = cfg.get("model")
+        if isinstance(current_model, str) and current_model.strip():
+            existing_models.append(current_model.strip())
+    has_non_lfm3_model = any(not m.startswith("lfm3/") for m in existing_models)
+
+    for config_path, cfg in configs:
+        providers = cfg.get("providers")
+        if not isinstance(providers, dict):
+            providers = {}
+            cfg["providers"] = providers
+        provider = providers.get("lfm3")
+        if not isinstance(provider, dict):
+            provider = {}
+            providers["lfm3"] = provider
+        provider["name"] = "LFM3 (Tailscale)"
+        env_vars = provider.get("env")
+        if not isinstance(env_vars, list):
+            env_vars = []
+        if "OLLAMA_API_KEY" not in env_vars:
+            env_vars.append("OLLAMA_API_KEY")
+        provider["env"] = env_vars
+        provider["package"] = "@opencode/ai/providers/openai-compatible"
+        settings = provider.get("settings")
+        if not isinstance(settings, dict):
+            settings = {}
+            provider["settings"] = settings
+        settings["baseURL"] = base_url
+        settings.pop("apiKey", None)
+        models = provider.get("models")
+        if not isinstance(models, dict):
+            models = {}
+            provider["models"] = models
+        model_cfg = models.get(model)
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+            models[model] = model_cfg
+        model_cfg["name"] = "LFM3 Omni 2B"
+        model_cfg["capabilities"] = {
+            "tools": True,
+            "input": ["text", "image"],
+            "output": ["text"],
+        }
+        model_cfg["limit"] = {"context": 32768, "output": 4096}
+        current_model = cfg.get("model")
+        if isinstance(current_model, str) and current_model.strip():
+            if current_model.strip().startswith("lfm3/"):
+                cfg["model"] = model_ref
+        elif not has_non_lfm3_model:
+            cfg["model"] = model_ref
+        write_json_atomic(config_path, cfg)
+        print(f"t3-lfm3: configured OpenCode provider lfm3 ({model_ref}) in {config_path}")
     return True
 
 
