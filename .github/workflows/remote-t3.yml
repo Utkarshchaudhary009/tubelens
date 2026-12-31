@@ -45,6 +45,9 @@ jobs:
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
       UI_LAB_URL: https://ui-lab-psi.vercel.app
       UI_LAB_TOKEN: ${{ secrets.UI_LAB_TOKEN }}
+      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      OLLAMA_BASE_URL: ${{ secrets.OLLAMA_BASE_URL || 'https://steal-lfm3.tail19675d.ts.net/v1' }}
+      OLLAMA_MODEL: ${{ secrets.OLLAMA_MODEL || 'lfm3-omni-2b' }}
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true"
     steps:
       - uses: actions/checkout@v4
@@ -726,6 +729,19 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-worktrees-enc.sh" restore
+
+      - name: Configure LFM3 provider for OpenCode and T3 Code
+        if: steps.handoff_guard.outputs.yield != '1'
+        env:
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          OLLAMA_BASE_URL: ${{ secrets.OLLAMA_BASE_URL || 'https://steal-lfm3.tail19675d.ts.net/v1' }}
+          OLLAMA_MODEL: ${{ secrets.OLLAMA_MODEL || 'lfm3-omni-2b' }}
+        run: |
+          set -euo pipefail
+          if [ -n "${OLLAMA_API_KEY:-}" ]; then
+            printf '::add-mask::%s\n' "$OLLAMA_API_KEY" || true
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/t3-lfm3-provider.py"
 
       - name: Start t3 serve (port 3773)
         if: steps.handoff_guard.outputs.yield != '1'
