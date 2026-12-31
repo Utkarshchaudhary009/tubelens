@@ -1508,6 +1508,7 @@ jobs:
             fi
           } | tee -a "$GITHUB_WORKSPACE/t3-url.txt"
           echo "host=$TUNNEL_HOST" >> "$GITHUB_OUTPUT"
+          echo "kind=$TUNNEL_KIND" >> "$GITHUB_OUTPUT"
           echo "pairing=$PAIRING_PUBLIC" >> "$GITHUB_OUTPUT"
           echo "=================================================="
           echo "Pair this session (auto-picks laptop vs phone by device):"
@@ -1524,11 +1525,7 @@ jobs:
           echo "Bare tunnel root (manual token entry — avoid):"
           echo "  $TUNNEL_HOST"
           echo "=================================================="
-          if [ "$TUNNEL_KIND" = "tailscale-serve" ]; then
-            echo "tunnel probe skipped (tailscale serve is tailnet-private)"
-          else
-            curl -s -o /dev/null -w "tunnel probe http_code=%{http_code}\n" --max-time 10 "$TUNNEL_HOST/" || true
-          fi
+          echo "Detailed listener/Tailscale/DNS/TLS diagnostics run in the next step."
           if ! command -v vercel >/dev/null 2>&1 || [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
             echo "Vercel CLI or secrets not set; skipping optional vercel diagnostic (PAT/Blob flow unchanged)."
           else
@@ -1572,6 +1569,99 @@ jobs:
             fi
           fi
           rm -f "$GITHUB_WORKSPACE/t3-url.txt"
+
+      # Diagnostics stay separate from provisioning and never log pairing credentials.
+      - name: Diagnose T3 listener and tunnel path
+        if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
+        env:
+          TUNNEL_HOST: ${ steps.tunnel.outputs.host }
+          TUNNEL_KIND: ${ steps.tunnel.outputs.kind }
+        shell: bash
+        run: |
+          # Capture evidence without taking down an otherwise healthy session.
+          set +e
+          HOST="${TUNNEL_HOST#https://}"
+          HOST="${HOST%%/*}"
+
+          echo "========== T3 NETWORK DIAGNOSTICS =========="
+          echo "tunnel_kind=${TUNNEL_KIND:-unknown}"
+          echo "tunnel_host=$HOST"
+          echo "runner_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+
+          echo
+          echo "--- 1. Local T3 listener ---"
+          if command -v ss >/dev/null 2>&1; then
+            sudo ss -ltnp 2>&1 | awk 'NR == 1 || /:3773([[:space:]]|$)/'
+          else
+            echo "ss command unavailable"
+          fi
+          ps -eo pid,etime,stat,comm,args | grep -E '[t]3 serve|[t]3-server' || echo "No matching T3 server process found."
+
+          probe() {
+            local label="$1"
+            local url="$2"
+            local result rc
+            result="$(curl --silent --show-error --output /dev/null --write-out 'http_code=%{http_code} remote_ip=%{remote_ip} time_connect=%{time_connect}s time_tls=%{time_appconnect}s total=%{time_total}s' --connect-timeout 5 --max-time 15 "$url" 2>&1)"
+            rc=$?
+            echo "probe=$label curl_exit=$rc $result"
+          }
+
+          echo
+          echo "--- 2. Direct local HTTP probe ---"
+          probe local_http "http://127.0.0.1:3773/"
+
+          echo
+          echo "--- 3. DNS resolution for tunnel hostname ---"
+          if command -v getent >/dev/null 2>&1; then
+            getent ahosts "$HOST" 2>&1 | head -n 8
+            echo "dns_lookup_exit=${PIPESTATUS[0]}"
+          else
+            echo "getent command unavailable"
+          fi
+
+          echo
+          echo "--- 4. HTTPS/TLS probe from this runner ---"
+          probe runner_to_tunnel "https://$HOST/"
+
+          echo
+          echo "--- 5. Tailscale daemon identity/state (safe fields only) ---"
+          if command -v tailscale >/dev/null 2>&1; then
+            TS_JSON="$(sudo timeout 12 tailscale status --json 2>&1)"
+            TS_RC=$?
+            echo "tailscale_status_exit=$TS_RC"
+            if [ "$TS_RC" -eq 0 ]; then
+              printf '%s' "$TS_JSON" | python3 -c '
+          import json, sys
+          try:
+              data = json.load(sys.stdin)
+              self_node = data.get("Self") or {}
+              print("backend_state=" + str(data.get("BackendState", "unknown")))
+              for key in ("HostName", "DNSName", "Online", "TailscaleIPs"):
+                  print(key.lower() + "=" + str(self_node.get(key, "unknown")))
+          except Exception as exc:
+              print("Could not parse Tailscale status JSON: " + str(exc))
+          '
+            else
+              printf '%s\n' "$TS_JSON" | tail -n 15
+            fi
+
+            echo
+            echo "--- 6. Tailscale Funnel configuration ---"
+            sudo timeout 12 tailscale funnel status 2>&1
+            echo "funnel_status_exit=$?"
+
+            echo
+            echo "--- 7. Tailscale Serve configuration ---"
+            sudo timeout 12 tailscale serve status 2>&1
+            echo "serve_status_exit=$?"
+          else
+            echo "tailscale CLI is not installed; tunnel_kind=$TUNNEL_KIND"
+          fi
+
+          echo
+          echo "========== END T3 NETWORK DIAGNOSTICS =========="
+          echo "::notice::The HTTPS probe originates from this same runner. A failure can be a self-routing/hairpin issue; it is not proof that the public endpoint is unreachable. Verify independently from another device/network."
+          exit 0
 
       - name: Remove local t3 pairing file
         if: always()
