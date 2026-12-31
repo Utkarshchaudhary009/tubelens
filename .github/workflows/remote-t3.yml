@@ -1417,7 +1417,7 @@ jobs:
               fi
 
               echo "Public DNS A records for $host:"
-              printf '%s\\n' "$ips"
+              echo "$ips"
               while IFS= read -r ip; do
                 [ -n "$ip" ] || continue
                 if result="$(curl --noproxy '*' -4 --resolve "${host}:443:${ip}" \
