@@ -1,18 +1,18 @@
-# remote-t3 — ephemeral T3 remote-dev behind Tailscale Serve/Funnel or Cloudflare Quick Tunnel.
+# remote-t3 — ephemeral T3 remote-dev reachable via T3 Connect (built-in cloudflared relay).
 #
 # Non-obvious invariants (details live in scripts/t3-*.sh):
 #   - 2-runner handoff: successor pre-warms while primary serves, uploads encrypted
 #     t3-handoff-ready-<old_id>, waits for primary to stop `t3 serve` and save, then restores.
-#   - Pairing URL: `#token=` never reaches a server — publish the FULL URL (fragment included)
-#     to /api/v1/tunnel-url (`t3` / `t3-phone`), never bare host. Minted once per run (~5h TTL
-#     if supported, else ~5m serve-log URL); already-paired devices use persistent auth_sessions.
+#   - T3 Connect: `t3 serve` runs `cloudflared` from PATH and links to your T3 account using
+#     the encrypted cloud-*.bin + server-signing-key.bin files persisted by t3-t3code-auth.sh.
+#     Never run two `t3 serve` instances concurrently with the same cloud-relay credential.
 #   - Secrets: `PAT` (Actions r/w) is required for self-chain/dispatch (GITHUB_TOKEN cannot
-#     trigger workflows). `TUNNEL_UPDATE_TOKEN` doubles as the openssl passphrase for *.enc
-#     (rotating it forces fresh identity / re-login, fail-open). Never store plaintext secrets,
-#     raw sqlite, *-wal/-shm, or logs in cache/artifact; never use BLOB_READ_WRITE_TOKEN here.
+#     trigger workflows). `TUNNEL_UPDATE_TOKEN` is the openssl passphrase for *.enc (rotating
+#     it forces fresh identity / re-login, fail-open). Never store plaintext secrets, raw
+#     sqlite, *-wal/-shm, or logs in cache/artifact; never use BLOB_READ_WRITE_TOKEN here.
 #   - Stop loop: Disable the workflow first, then cancel (cancel alone self-chains).
 #   - Persistence: compressed sqlite (zstd, legacy-compatible) + worktrees (never pushed to
-#     origin; T3 storageCleanup owns lifecycle) + auth/config/browser/cert bundles;
+#     origin; T3 storageCleanup owns lifecycle) + auth/config/browser bundles;
 #     t3-storage-prune.sh keeps newest 2 generations per stream+branch.
 #   - Legacy state.sqlite is deleted on restore so a missing V2 backup starts clean.
 name: remote-t3
@@ -684,24 +684,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" restore
 
-      - name: Restore encrypted Tailscale certs (cache)
-        if: steps.handoff_guard.outputs.yield != '1'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/.tailscale-certs-restore/tailscale-certs.tar.enc
-          key: t3-tailscale-certs-${{ github.run_number }}
-          restore-keys: |
-            t3-tailscale-certs-
-
-      - name: Restore encrypted Tailscale certs
-        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
-        continue-on-error: true
-        env:
-          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-          GH_TOKEN: ${{ secrets.PAT || github.token }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-        run: bash "$GITHUB_WORKSPACE/scripts/t3-tailscale-certs.sh" restore
-
       # Must run after sqlite restore and before worktrees restore / `t3 serve`.
       - name: Restore extra project workspaces (recreate missing roots)
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -728,6 +710,7 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/scripts/t3-worktrees-enc.sh" restore
 
       - name: Start t3 serve (port 3773)
+        id: t3_serve
         if: steps.handoff_guard.outputs.yield != '1'
         run: |
           set -euo pipefail
@@ -736,10 +719,8 @@ jobs:
           echo "$T3_PID" > /tmp/t3.pid
           echo "Waiting for t3 serve (max 180s)..."
           READY=0
-          # HTTP opens before pairing markers are printed; wait for both.
           for i in $(seq 1 90); do
-            if grep -q '^Connection string:' /tmp/t3.log &&
-               grep -q '^Pairing URL:' /tmp/t3.log &&
+            if grep -q 'T3 Code server is ready\.' /tmp/t3.log &&
                curl -s -o /dev/null --max-time 2 http://127.0.0.1:3773/ 2>/dev/null; then
               READY=1
               break
@@ -752,516 +733,46 @@ jobs:
           done
 
           if [ "$READY" != 1 ]; then
-            echo "T3 did not become pairing-ready within 180 seconds."
+            echo "T3 did not become ready within 180 seconds."
             echo "Safe diagnostic log tail (credentials redacted):"
-            sed -E 's/(#token=)[^[:space:]]+/\1[REDACTED]/g; s/^Token: .*/Token: [REDACTED]/' /tmp/t3.log | tail -n 40 || true
+            sed -E 's/(#token=|%23token%3D)[^[:space:]&]+/\1[REDACTED]/g; s/^Token: .*/Token: [REDACTED]/; s/^Pairing URL: .*/Pairing URL: [REDACTED]/; s/^App link: .*/App link: [REDACTED]/' /tmp/t3.log | tail -n 40 || true
             exit 1
           fi
 
-          CONNECTION_STRING="$(sed -n 's/^Connection string: //p' /tmp/t3.log | head -n 1)"
-          LOCAL_PAIRING="$(sed -n 's/^Pairing URL: //p' /tmp/t3.log | head -n 1)"
           T3_TOKEN="$(sed -n 's/^Token: //p' /tmp/t3.log | head -n 1)"
-          if [ -n "$T3_TOKEN" ]; then
-            echo "::add-mask::$T3_TOKEN"
-          fi
-          if [ -n "$LOCAL_PAIRING" ]; then
-            echo "::add-mask::$LOCAL_PAIRING"
-          fi
-
-          if [ -z "$CONNECTION_STRING" ] || ! printf '%s' "$LOCAL_PAIRING" | grep -Eq '^http://[^[:space:]/]+:3773/pair#token=[A-Za-z0-9]{8,64}'; then
-            echo "T3 startup markers were present but the pairing details were malformed."
-            exit 1
-          fi
-
-          {
-            printf 'Connection string: %s\n' "$CONNECTION_STRING"
-            printf 'Pairing URL: %s\n' "$LOCAL_PAIRING"
-          } > "$GITHUB_WORKSPACE/t3-url.txt"
+          LOCAL_PAIRING="$(sed -n 's/^Pairing URL: //p' /tmp/t3.log | head -n 1)"
+          APP_LINK="$(sed -n 's/^App link: //p' /tmp/t3.log | head -n 1)"
+          [ -n "$T3_TOKEN" ] && echo "::add-mask::$T3_TOKEN"
+          [ -n "$LOCAL_PAIRING" ] && echo "::add-mask::$LOCAL_PAIRING"
+          [ -n "$APP_LINK" ] && echo "::add-mask::$APP_LINK"
           echo "t3 serve ready (pid=$T3_PID)"
 
-      # Fail-open status check: keeps existing t3 pair tunnel active alongside T3 Connect.
       - name: Check T3 Connect status (fail-open)
-        if: steps.handoff_guard.outputs.yield != '1'
+        if: steps.handoff_guard.outputs.yield != '1' && steps.t3_serve.outcome == 'success'
         continue-on-error: true
         run: |
-          if command -v t3 >/dev/null 2>&1; then
-            timeout 30 t3 connect status || echo "::warning::t3 connect status failed (fail-open)."
-          else
+          if ! command -v t3 >/dev/null 2>&1; then
             echo "::warning::t3 CLI not found; skipping T3 Connect status check."
+            exit 0
+          fi
+          READY=0
+          for i in $(seq 1 12); do
+            STATUS_JSON="$(timeout 15 t3 connect status --json 2>/dev/null || true)"
+            REACHABLE="$(printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("reachability") or {}; print(1 if r.get("status") == "reachable" else 0)' 2>/dev/null || echo 0)"
+            if [ "$REACHABLE" = "1" ]; then
+              READY=1
+              break
+            fi
+            sleep 5
+          done
+          timeout 30 t3 connect status || echo "::warning::t3 connect status failed (fail-open)."
+          if [ "$READY" != "1" ]; then
+            echo "::warning::T3 Connect did not report reachable within 60s (fail-open)."
           fi
           exit 0
-
-      - name: Start permanent Tailscale or Cloudflare quick tunnel + publish pairing URL
-        if: steps.handoff_guard.outputs.yield != '1'
-        id: tunnel
-        env:
-          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-          TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
-          TAILSCALE_FUNNEL: ${{ vars.TAILSCALE_FUNNEL }}
-          TAILSCALE_TAGS: ${{ vars.TAILSCALE_TAGS }}
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-        run: |
-          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
-          fi
-          if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
-            echo "::add-mask::$TAILSCALE_AUTHKEY"
-          fi
-          TUNNEL_HOST=""
-          TUNNEL_KIND=""
-          TS_MODE="serve"
-
-          # Tailscale Serve/Funnel (preferred); fail-open to Cloudflare Quick Tunnel.
-          if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
-            TS_HOSTNAME="${TAILSCALE_HOSTNAME:-t3-runner}"
-            TS_TAGS="${TAILSCALE_TAGS:-tag:t3-runner}"
-            TS_MODE="serve"
-            if [ "${TAILSCALE_FUNNEL:-false}" = "true" ]; then
-              TS_MODE="funnel"
-            fi
-            echo "Provisioning Tailscale (${TS_MODE}) as hostname=${TS_HOSTNAME}..."
-            rm -f /tmp/tailscale-host.txt
-            set +e
-            (
-              set -euo pipefail
-              if ! command -v tailscale >/dev/null 2>&1; then
-                timeout 120 bash -c 'curl -fsSL --connect-timeout 20 --max-time 60 https://tailscale.com/install.sh | sh'
-              fi
-              if ! sudo tailscale status >/dev/null 2>&1; then
-                if command -v systemctl >/dev/null 2>&1 && sudo systemctl start tailscaled 2>/dev/null; then
-                  :
-                else
-                  sudo mkdir -p /var/lib/tailscale /var/run/tailscale
-                  sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock > /tmp/tailscaled.log 2>&1 &
-                fi
-                for _i in $(seq 1 15); do
-                  [ -S /var/run/tailscale/tailscaled.sock ] && break
-                  sleep 1
-                done
-              fi
-              TS_KEY_BASE="${TAILSCALE_AUTHKEY%%\?*}"
-              TS_KEY_QUERY=""
-              case "$TAILSCALE_AUTHKEY" in
-                *\?*) TS_KEY_QUERY="?${TAILSCALE_AUTHKEY#*\?}" ;;
-                tskey-client-*) TS_KEY_QUERY="?ephemeral=true&preauthorized=true" ;;
-              esac
-              umask 077
-              TS_KEY_FILE="$(mktemp)"
-              trap 'rm -f "$TS_KEY_FILE"' EXIT
-              printf '%s' "${TS_KEY_BASE}${TS_KEY_QUERY}" > "$TS_KEY_FILE"
-              chmod 600 "$TS_KEY_FILE"
-              TS_AUTH_ARG="file:${TS_KEY_FILE}"
-              TS_UP_ARGS=(--authkey="$TS_AUTH_ARG" --hostname="$TS_HOSTNAME" --accept-dns=false)
-              case "$TAILSCALE_AUTHKEY" in
-                tskey-client-*)
-                  TS_UP_ARGS+=("--advertise-tags=$TS_TAGS")
-                  ;;
-              esac
-              sudo timeout 60 tailscale up "${TS_UP_ARGS[@]}"
-              TS_DNS="$(sudo tailscale status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Self") or {}).get("DNSName") or "").rstrip("."))')"
-              if ! printf '%s' "$TS_DNS" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net$'; then
-                echo "Tailscale DNSName invalid or MagicDNS disabled: ${TS_DNS:-<empty>}" >&2
-                exit 1
-              fi
-              sudo timeout 60 tailscale "$TS_MODE" --bg 3773
-              printf '%s' "https://${TS_DNS}" > /tmp/tailscale-host.txt
-            )
-            TS_RC=$?
-            set -e
-            if [ "$TS_RC" -eq 0 ]; then
-              TUNNEL_HOST="$(cat /tmp/tailscale-host.txt 2>/dev/null || true)"
-              rm -f /tmp/tailscale-host.txt
-              if [ -n "$TUNNEL_HOST" ]; then
-                TUNNEL_KIND="tailscale-${TS_MODE}"
-                echo "Tailscale (${TS_MODE}) provisioned at $TUNNEL_HOST"
-              fi
-            else
-              rm -f /tmp/tailscale-host.txt
-              echo "::warning::Tailscale (${TS_MODE}) setup failed; falling back to Cloudflare Quick Tunnel."
-              sudo tailscale serve reset 2>/dev/null || true
-              sudo tailscale funnel reset 2>/dev/null || true
-              sudo tailscale logout 2>/dev/null || true
-              TUNNEL_HOST=""
-            fi
-          fi
-
-          # Probe public IPv4 edges directly to bypass MagicDNS/self-routing.
-          if [ "$TUNNEL_KIND" = "tailscale-funnel" ]; then
-            funnel_public_probe() {
-              local host="$1"
-              local dns_json ips ip result rc failed=0
-
-              if dns_json="$(curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 \
-                "https://dns.google/resolve?name=${host}&type=A" 2>/dev/null)"; then
-                ips="$(printf '%s' "$dns_json" | python3 -c '
-          import ipaddress, json, sys
-          try:
-              data = json.load(sys.stdin)
-              for answer in data.get("Answer") or []:
-                  if answer.get("type") == 1:
-                      address = ipaddress.ip_address(answer.get("data", ""))
-                      if address.version == 4 and address.is_global:
-                          print(address)
-          except Exception:
-              pass
-          ' 2>/dev/null || true)"
-              else
-                ips=""
-              fi
-
-              if [ -z "$ips" ]; then
-                echo "Public DNS returned no global IPv4 A records for $host."
-                return 1
-              fi
-
-              echo "Public DNS A records for $host:"
-              echo "$ips"
-              while IFS= read -r ip; do
-                [ -n "$ip" ] || continue
-                if result="$(curl --noproxy '*' -4 --resolve "${host}:443:${ip}" \
-                  --silent --show-error --output /dev/null \
-                  --write-out 'http_code=%{http_code} remote_ip=%{remote_ip} time_connect=%{time_connect}s time_tls=%{time_appconnect}s total=%{time_total}s' \
-                  --connect-timeout 6 --max-time 15 "https://${host}/" 2>&1)"; then
-                  rc=0
-                else
-                  rc=$?
-                fi
-                echo "public_edge_ipv4=$ip curl_exit=$rc $result"
-                if [ "$rc" -ne 0 ] || printf '%s' "$result" | grep -q 'http_code=000'; then
-                  failed=1
-                fi
-              done <<< "$ips"
-
-              return "$failed"
-            }
-
-            TS_PUBLIC_HOST="${TUNNEL_HOST#https://}"
-            TS_PUBLIC_HOST="${TS_PUBLIC_HOST%%/*}"
-
-          # Bail fast on ACME 429; otherwise wait up to 60s for dns-01 cert issuance.
-          tailscale_acme_rate_limited() {
-              command -v journalctl >/dev/null 2>&1 || return 1
-              sudo journalctl -u tailscaled --no-pager -n 120 2>/dev/null \
-                | grep -qiE 'acme:error:rateLimited|too many certificates.*already issued'
-            }
-
-            TS_CERT_FILE="/var/lib/tailscale/certs/${TS_PUBLIC_HOST}.crt"
-            TS_RATE_LIMITED=0
-            if ! sudo test -s "$TS_CERT_FILE" 2>/dev/null; then
-              echo "No cached TLS cert for $TS_PUBLIC_HOST yet; waiting up to 60s for ACME issuance..."
-              for _w in $(seq 1 12); do
-                if sudo test -s "$TS_CERT_FILE" 2>/dev/null; then
-                  echo "TLS cert for $TS_PUBLIC_HOST is ready."
-                  break
-                fi
-                if tailscale_acme_rate_limited; then
-                  TS_RATE_LIMITED=1
-                  break
-                fi
-                sleep 5
-              done
-            fi
-
-            if [ "$TS_RATE_LIMITED" -eq 1 ]; then
-              echo "::warning::Tailscale ACME hit Let's Encrypt rate limit (HTTP 429) for $TS_PUBLIC_HOST; failing over immediately to Cloudflare Quick Tunnel."
-              sudo timeout 30 tailscale funnel reset 2>&1 || true
-              TUNNEL_HOST=""
-              TUNNEL_KIND=""
-            else
-              echo "Checking actual public Funnel ingress for $TS_PUBLIC_HOST..."
-              if funnel_public_probe "$TS_PUBLIC_HOST"; then
-                echo "Public Funnel ingress check passed."
-              elif tailscale_acme_rate_limited; then
-                echo "::warning::Tailscale ACME hit Let's Encrypt rate limit (HTTP 429) for $TS_PUBLIC_HOST; failing over immediately to Cloudflare Quick Tunnel."
-                sudo timeout 30 tailscale funnel reset 2>&1 || true
-                TUNNEL_HOST=""
-                TUNNEL_KIND=""
-              else
-                echo "::warning::Funnel is configured but public ingress failed. Re-registering Funnel once."
-                sudo timeout 30 tailscale funnel reset 2>&1 || true
-                if sudo timeout 60 tailscale funnel --bg 3773; then
-                  sleep 12
-                  if funnel_public_probe "$TS_PUBLIC_HOST"; then
-                    echo "Public Funnel ingress recovered after re-registration."
-                  else
-                    echo "::warning::Public Funnel ingress still fails; switching T3 to Cloudflare Quick Tunnel."
-                    sudo timeout 30 tailscale funnel reset 2>&1 || true
-                    TUNNEL_HOST=""
-                    TUNNEL_KIND=""
-                  fi
-                else
-                  echo "::warning::Funnel re-registration failed; switching T3 to Cloudflare Quick Tunnel."
-                  sudo timeout 30 tailscale funnel reset 2>&1 || true
-                  TUNNEL_HOST=""
-                  TUNNEL_KIND=""
-                fi
-              fi
-            fi
-          fi
-
-          # Fallback: retry Cloudflare Quick Tunnel with backoff (handles HTTP 429).
-          if [ -z "$TUNNEL_HOST" ]; then
-            MAX_TUNNEL_ATTEMPTS=4
-            CLOUDFLARED_PID=""
-            for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
-              : > /tmp/cloudflared.log
-              nohup cloudflared tunnel --url http://localhost:3773 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-              CLOUDFLARED_PID=$!
-              echo "Requesting Cloudflare Quick Tunnel (attempt $attempt/$MAX_TUNNEL_ATTEMPTS)..."
-
-              for i in $(seq 1 45); do
-                TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-                if [ -n "$TUNNEL_HOST" ]; then break; fi
-                if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
-                  echo "cloudflared exited before publishing a tunnel URL."
-                  break
-                fi
-                sleep 2
-              done
-
-              if [ -n "$TUNNEL_HOST" ]; then
-                TUNNEL_KIND="cloudflare-quick"
-                echo "Cloudflare Quick Tunnel provisioned on attempt $attempt."
-                break
-              fi
-
-              echo "Tunnel attempt $attempt did not produce a public URL."
-              tail -n 20 /tmp/cloudflared.log || true
-
-              if kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
-                kill "$CLOUDFLARED_PID" 2>/dev/null || true
-                wait "$CLOUDFLARED_PID" 2>/dev/null || true
-              fi
-
-              if [ "$attempt" -lt "$MAX_TUNNEL_ATTEMPTS" ]; then
-                case "$attempt" in
-                  1) RETRY_DELAY=60 ;;
-                  2) RETRY_DELAY=120 ;;
-                  *) RETRY_DELAY=240 ;;
-                esac
-                echo "Retrying Cloudflare provisioning in $RETRY_DELAY seconds."
-                sleep "$RETRY_DELAY"
-              fi
-            done
-          fi
-
-          if [ -z "$TUNNEL_HOST" ]; then
-            echo "::error::Tunnel provisioning failed (Tailscale if configured, and $MAX_TUNNEL_ATTEMPTS Cloudflare attempts). State will still be saved, but this run will not self-chain without a tunnel."
-            tail -n 60 /tmp/cloudflared.log || true
-            exit 1
-          fi
-          LOCAL_PAIRING=$(grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' /tmp/t3.log | head -n 1 || true)
-          if [ -z "$LOCAL_PAIRING" ]; then
-            echo "FAILED to find the Pairing URL line in t3 log (fail-open: ending publish with empty outputs; work is still saved)."
-            echo "Safe diagnostic log tail (credentials redacted):"
-            sed -E 's/(#token=)[^[:space:]]+/\1[REDACTED]/g; s/^Token: .*/Token: [REDACTED]/' /tmp/t3.log | tail -n 40 || true
-            exit 0
-          fi
-          # Mask immediately before minting or logging anything else.
-          echo "::add-mask::$LOCAL_PAIRING"
-          LOCAL_TOKEN="$(printf '%s' "$LOCAL_PAIRING" | sed -n 's/.*#token=//p')"
-          if [ -n "$LOCAL_TOKEN" ]; then
-            echo "::add-mask::$LOCAL_TOKEN"
-          fi
-          # Dual-device single mint: laptop -> `t3`, phone -> `t3-phone` (fail-open).
-          mint_pair_url() {
-            local dev_label="$1"
-            local out_json="" url="" cred="" local_url=""
-            out_json="$(timeout 60 t3 auth pairing create --ttl 5h --label "$dev_label" --base-url "$TUNNEL_HOST" --json 2>/dev/null || true)"
-            if [ -n "$out_json" ]; then
-              url="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("pairUrl"); print(v if isinstance(v,str) else "")' "$out_json" 2>/dev/null || true)"
-              cred="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("credential"); print(v if isinstance(v,str) else "")' "$out_json" 2>/dev/null || true)"
-            fi
-            if [ -z "$url" ]; then
-              local_url="$(timeout 60 t3 pair --ttl 5h --label "$dev_label" 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
-              [ -z "$local_url" ] && local_url="$(timeout 60 t3 pair --label "$dev_label" 2>/dev/null | grep -oE 'http://[^[:space:]/]*:3773/pair#token=[A-Za-z0-9]{8,64}' | head -n 1 || true)"
-              if [ -n "$local_url" ]; then
-                url="$(printf '%s' "$local_url" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
-                cred="$(printf '%s' "$local_url" | sed -n 's/.*#token=//p')"
-              fi
-            fi
-            [ -n "$cred" ] && echo "::add-mask::$cred" >&2
-            [ -n "$url" ] && echo "::add-mask::$url" >&2
-            printf '%s' "$url"
-          }
-
-          PAIRING_PUBLIC="$(mint_pair_url "laptop")"
-          if [ -z "$PAIRING_PUBLIC" ]; then
-            echo "Fresh laptop mint unavailable; using the t3 serve log pairing URL."
-            PAIRING_PUBLIC="$(printf '%s' "$LOCAL_PAIRING" | sed -E "s|http://[^[:space:]/]*:3773|${TUNNEL_HOST}|")"
-          fi
-          PAIRING_RE='^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.trycloudflare\.com|\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net)(:[0-9]{1,5})?/pair#token=[^[:space:]]+$'
-          if ! printf '%s' "$PAIRING_PUBLIC" | grep -Eq "$PAIRING_RE"; then
-            echo "Host-swapped laptop pairing URL looks wrong (fail-open: ending publish; work is still saved and chained)."
-            rm -f "$GITHUB_WORKSPACE/t3-url.txt"
-            exit 0
-          fi
-          echo "::add-mask::$PAIRING_PUBLIC"
-
-          PHONE_PAIRING="$(mint_pair_url "phone")"
-          if printf '%s' "$PHONE_PAIRING" | grep -Eq "$PAIRING_RE"; then
-            echo "::add-mask::$PHONE_PAIRING"
-          else
-            echo "::warning::Phone pairing URL mint failed; laptop URL remains live (fail-open)."
-            PHONE_PAIRING=""
-          fi
-
-          {
-            echo "PUBLIC_TUNNEL=$TUNNEL_HOST"
-            echo "PUBLIC_PAIRING=$PAIRING_PUBLIC"
-            echo "PUBLIC_PAIRING_LAPTOP=$PAIRING_PUBLIC"
-            if [ -n "$PHONE_PAIRING" ]; then
-              echo "PUBLIC_PAIRING_PHONE=$PHONE_PAIRING"
-            fi
-          } >> "$GITHUB_WORKSPACE/t3-url.txt"
-          echo "host=$TUNNEL_HOST" >> "$GITHUB_OUTPUT"
-          echo "kind=$TUNNEL_KIND" >> "$GITHUB_OUTPUT"
-          echo "pairing=$PAIRING_PUBLIC" >> "$GITHUB_OUTPUT"
-          echo "tunnel_kind=$TUNNEL_KIND tunnel_host=$TUNNEL_HOST phone_minted=$([ -n "$PHONE_PAIRING" ] && echo 1 || echo 0)"
-          echo "pair_redirect=https://tubelens-neon.vercel.app/dev/t3"
-          if command -v vercel >/dev/null 2>&1 && [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
-            vercel inspect https://tubelens-neon.vercel.app --token "$VERCEL_TOKEN" 2>&1 | head -n 20 \
-              || echo "::warning::vercel inspect failed (fail-open)."
-          fi
-          if [ -z "$TUNNEL_UPDATE_TOKEN" ]; then
-            echo "::warning::TUNNEL_UPDATE_TOKEN unset; skipping slot publish."
-            rm -f "$GITHUB_WORKSPACE/t3-url.txt"
-            exit 0
-          fi
-          publish_slot() {
-            local slot="$1"
-            local target_url="$2"
-            local resp body code err
-            resp="$(mktemp)"
-            body="$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "url": sys.argv[2], "runId": sys.argv[3]}))' "$slot" "$target_url" "${{ github.run_id }}")"
-            code="$(curl -s -o "$resp" -w "%{http_code}" --max-time 30 -X POST "https://tubelens-neon.vercel.app/api/v1/tunnel-url" \
-              -H "Authorization: Bearer $TUNNEL_UPDATE_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "$body")" || true
-            err="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); e=d.get('error') or {}; print((e.get('code','')+':'+e.get('message','')) if e else 'none')" "$resp" 2>/dev/null || echo unparseable)"
-            echo "BLOB_PUBLISH slot=$slot http_code=$code error=$err"
-            rm -f "$resp"
-            case "$code" in
-              2*) return 0 ;;
-              *) return 1 ;;
-            esac
-          }
-          if publish_slot "t3" "$PAIRING_PUBLIC"; then
-            date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
-          else
-            echo "::warning::Laptop slot publish failed; tunnel stays up."
-          fi
-          if [ -n "$PHONE_PAIRING" ]; then
-            publish_slot "t3-phone" "$PHONE_PAIRING" \
-              || echo "::warning::Phone slot publish failed (fail-open)."
-          fi
-          rm -f "$GITHUB_WORKSPACE/t3-url.txt"
-
-      - name: Diagnose T3 listener and tunnel path
-        if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
-        env:
-          TUNNEL_HOST: ${{ steps.tunnel.outputs.host }}
-          TUNNEL_KIND: ${{ steps.tunnel.outputs.kind }}
-        shell: bash
-        run: |
-          set +e
-          HOST="${TUNNEL_HOST#https://}"
-          HOST="${HOST%%/*}"
-
-          echo "tunnel_kind=${TUNNEL_KIND:-unknown} tunnel_host=$HOST runner_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-
-          echo
-          echo "--- 1. Local T3 listener ---"
-          if command -v ss >/dev/null 2>&1; then
-            sudo ss -ltnp 2>&1 | awk 'NR == 1 || /:3773([[:space:]]|$)/'
-          else
-            echo "ss command unavailable"
-          fi
-          ps -eo pid,etime,stat,comm,args | grep -E '[t]3 serve|[t]3-server' || echo "No matching T3 server process found."
-
-          probe() {
-            local label="$1"
-            local url="$2"
-            local result rc
-            result="$(curl --silent --show-error --output /dev/null --write-out 'http_code=%{http_code} remote_ip=%{remote_ip} time_connect=%{time_connect}s time_tls=%{time_appconnect}s total=%{time_total}s' --connect-timeout 5 --max-time 15 "$url" 2>&1)"
-            rc=$?
-            echo "probe=$label curl_exit=$rc $result"
-          }
-
-          echo
-          echo "--- 2. Direct local HTTP probe ---"
-          probe local_http "http://127.0.0.1:3773/"
-
-          echo
-          echo "--- 3. DNS resolution for tunnel hostname ---"
-          if command -v getent >/dev/null 2>&1; then
-            getent ahosts "$HOST" 2>&1 | head -n 8
-            echo "dns_lookup_exit=${PIPESTATUS[0]}"
-          else
-            echo "getent command unavailable"
-          fi
-
-          echo
-          echo "--- 4. HTTPS/TLS probe from this runner ---"
-          probe runner_to_tunnel "https://$HOST/"
-
-          echo
-          echo "--- 5. Tailscale daemon identity/state (safe fields only) ---"
-          if command -v tailscale >/dev/null 2>&1; then
-            TS_JSON="$(sudo timeout 12 tailscale status --json 2>&1)"
-            TS_RC=$?
-            echo "tailscale_status_exit=$TS_RC"
-            if [ "$TS_RC" -eq 0 ]; then
-              printf '%s' "$TS_JSON" | python3 -c '
-          import json, sys
-          try:
-              data = json.load(sys.stdin)
-              self_node = data.get("Self") or {}
-              print("backend_state=" + str(data.get("BackendState", "unknown")))
-              for key in ("HostName", "DNSName", "Online", "TailscaleIPs"):
-                  print(key.lower() + "=" + str(self_node.get(key, "unknown")))
-          except Exception as exc:
-              print("Could not parse Tailscale status JSON: " + str(exc))
-          '
-            else
-              printf '%s\n' "$TS_JSON" | tail -n 15
-            fi
-
-            echo
-            echo "--- 6. Tailscale Funnel configuration ---"
-            sudo timeout 12 tailscale funnel status 2>&1
-            echo "funnel_status_exit=$?"
-
-            echo
-            echo "--- 7. Tailscale Serve configuration ---"
-            sudo timeout 12 tailscale serve status 2>&1
-            echo "serve_status_exit=$?"
-
-            echo
-            echo "--- 8. Tailscale cert/ACME journal summary (safe filtered lines) ---"
-            if command -v journalctl >/dev/null 2>&1; then
-              sudo journalctl -u tailscaled --no-pager -n 200 2>&1 \
-                | grep -iE 'acme|cert\(|rateLimited|429|ingress|funnel|invalid-packet-filter|tls-cert-pending|TLS handshake' \
-                | tail -n 40 || echo "No matching cert/ACME journal lines."
-            else
-              echo "journalctl unavailable"
-            fi
-          else
-            echo "tailscale CLI is not installed; tunnel_kind=$TUNNEL_KIND"
-          fi
-
-          echo "::notice::HTTPS probe runs from the same runner; failure may be hairpinning, not an unreachable endpoint."
-          exit 0
-
-      - name: Remove local t3 pairing file
-        if: always()
-        run: rm -f "$GITHUB_WORKSPACE/t3-url.txt"
 
       - name: Start my-browser relay (optional)
-        if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
+        if: steps.handoff_guard.outputs.yield != '1'
         env:
           BROWSER_RELAY_TOKEN: ${{ secrets.BROWSER_RELAY_TOKEN }}
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
@@ -1288,14 +799,13 @@ jobs:
             echo "::warning::Could not fetch my-browser relay scripts (fail-open)."
           fi
           exit 0
-      - name: Keep alive (single publish + pre-warm handoff)
-        if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
+      - name: Keep alive (T3 Connect + pre-warm handoff)
+        if: steps.handoff_guard.outputs.yield != '1' && steps.t3_serve.outcome == 'success'
         env:
           PAT_TOKEN: ${{ secrets.PAT }}
           FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
           ME="${{ github.run_id }}"
           if [ -n "$PAT_TOKEN" ]; then
             GH_TOKEN="$PAT_TOKEN"
@@ -1310,7 +820,7 @@ jobs:
           PREWARM_TS=$((START_TS + PREWARM_AT))
           EXPIRES_TS=$((START_TS + MAX_SECONDS))
           mkdir -p "$HOME/.t3/userdata"
-          python3 - "$START_TS" "$PREWARM_TS" "$EXPIRES_TS" "$MAX_SECONDS" "$TUNNEL_HOST" "${{ github.run_id }}" "${{ github.run_number }}" "${{ steps.handoff_guard.outputs.role || 'primary' }}" <<'PY' || echo "::warning::Failed to write runner-status.json (fail-open)."
+          python3 - "$START_TS" "$PREWARM_TS" "$EXPIRES_TS" "$MAX_SECONDS" "" "${{ github.run_id }}" "${{ github.run_number }}" "${{ steps.handoff_guard.outputs.role || 'primary' }}" <<'PY' || echo "::warning::Failed to write runner-status.json (fail-open)."
           import json, os, sys, tempfile
           from datetime import datetime, timezone
           start_ts, prewarm_ts, expires_ts, max_s = map(int, sys.argv[1:5])
@@ -1395,19 +905,19 @@ jobs:
               NEXT_HEALTH=$((ELAPSED + 240))
               T3_ALIVE=0
               if curl -s -o /dev/null --max-time 10 http://127.0.0.1:3773/ 2>/dev/null; then T3_ALIVE=1; fi
-              TUN_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$TUNNEL_HOST/" 2>/dev/null || true)"
-              TUN_ALIVE=0
-              case "$TUN_CODE" in
-                2??|3??|4??) TUN_ALIVE=1 ;;
-              esac
-              echo "[${ELAPSED}s/${MAX_SECONDS}s] t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE code=${TUN_CODE:-000} successor=$SUCCESSOR_SEEN"
-              if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
+              CONNECT_SUMMARY="reachable=0 connections=0"
+              if command -v t3 >/dev/null 2>&1; then
+                CONNECT_JSON="$(timeout 15 t3 connect status --json 2>/dev/null || true)"
+                CONNECT_SUMMARY="$(printf '%s' "$CONNECT_JSON" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("reachability") or {}; ok=1 if r.get("status")=="reachable" else 0; n=r.get("readyConnections",0); print(f"reachable={ok} connections={n}")' 2>/dev/null || echo "reachable=0 connections=0")"
+              fi
+              echo "[${ELAPSED}s/${MAX_SECONDS}s] t3_serve=$T3_ALIVE $CONNECT_SUMMARY successor=$SUCCESSOR_SEEN"
+              if [ "$T3_ALIVE" = 1 ]; then
                 DEAD_COUNT=0
               else
                 DEAD_COUNT=$((DEAD_COUNT + 1))
-                echo "keepalive: both endpoints down ($DEAD_COUNT/3)"
+                echo "keepalive: t3_serve down ($DEAD_COUNT/3)"
                 if [ "$DEAD_COUNT" -ge 3 ]; then
-                  echo "::warning::Both endpoints down for ~12m; ending keepalive early."
+                  echo "::warning::t3_serve down for ~12m; ending keepalive early."
                   break
                 fi
               fi
@@ -1445,11 +955,6 @@ jobs:
             fi
           done
           pkill -TERM cloudflared 2>/dev/null || true
-          if command -v tailscale >/dev/null 2>&1; then
-            sudo tailscale serve reset 2>/dev/null || true
-            sudo tailscale funnel reset 2>/dev/null || true
-            sudo tailscale logout 2>/dev/null || true
-          fi
           exit 0
 
 
@@ -1458,7 +963,7 @@ jobs:
         run: |
           git add -N . || true
           # Exclude workflow-managed files so `git apply` succeeds on next restore.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!statev2.sqlite.*.enc' ':!.sqlite-restore' ':!.worktrees-restore' ':!t3-worktrees.tar.*.enc' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!tailscale-certs.tar.enc' ':!.tailscale-certs-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!statev2.sqlite.*.enc' ':!.sqlite-restore' ':!.worktrees-restore' ':!t3-worktrees.tar.*.enc' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           ENVIRONMENT_ID="$(cat ~/.t3/userdata/environment-id 2>/dev/null || true)"
           if [ -z "$ENVIRONMENT_ID" ] && [ -s "$GITHUB_WORKSPACE/t3-runtime.json" ]; then
@@ -1468,12 +973,7 @@ jobs:
           cp ~/.t3/userdata/settings.json "$GITHUB_WORKSPACE/settings.json" 2>/dev/null || true
           mkdir -p "$GITHUB_WORKSPACE/caches" 2>/dev/null || true
           cp ~/.t3/caches/opencode.json "$GITHUB_WORKSPACE/caches/opencode.json" 2>/dev/null || true
-          TUNNEL_HOST="${{ steps.tunnel.outputs.host }}"
-          PAIRING_PUBLIC="${T3_LATEST_PAIRING:-}"
-          if [ -z "$PAIRING_PUBLIC" ]; then
-            PAIRING_PUBLIC="${{ steps.tunnel.outputs.pairing }}"
-          fi
-          GITHUB_RUN_NUMBER="${{ github.run_number }}" TUNNEL_HOST="$TUNNEL_HOST" PAIRING_PUBLIC="$PAIRING_PUBLIC" ENVIRONMENT_ID="$ENVIRONMENT_ID" python3 - <<'EOF'
+          GITHUB_RUN_NUMBER="${{ github.run_number }}" ENVIRONMENT_ID="$ENVIRONMENT_ID" python3 - <<'EOF'
           import json, os, re
           # Delete credential-ish keys (not placeholder) so redacted values never look real on restore.
           SENSITIVE_RE = re.compile(
@@ -1511,24 +1011,14 @@ jobs:
             with open(path, "w") as f:
               json.dump(doc, f, indent=2)
             print(f"scrub: {path}: removed {n} sensitive key(s)")
-          try:
-            with open("last-remint.txt") as f:
-              minted_at = f.read().strip()
-          except OSError:
-            minted_at = ""
-          tunnel_host = os.environ.get("TUNNEL_HOST", "")
           environment_id = os.environ.get("ENVIRONMENT_ID", "").strip()
-          full_pairing = os.environ.get("PAIRING_PUBLIC", "")
-          masked_pairing = re.sub(
-            r"(#token=)[^&\s]+", r"\1***REDACTED***", full_pairing
-          )
           state = {
             "run_number": int(os.environ.get("GITHUB_RUN_NUMBER", "0")),
-            "tunnel_url": tunnel_host,
-            "pairing_url": masked_pairing,
-            "last_remint_at": minted_at,
-            "minted_at": minted_at,
-            "tunnel_host": tunnel_host,
+            "tunnel_url": "",
+            "pairing_url": "",
+            "last_remint_at": "",
+            "minted_at": "",
+            "tunnel_host": "",
             "environment_id": environment_id,
           }
           with open("state.json", "w") as f:
@@ -1536,14 +1026,14 @@ jobs:
           with open("t3-runtime.json", "w") as f:
             json.dump(
               {
-                "tunnel_host": tunnel_host,
+                "tunnel_host": "",
                 "environment_id": environment_id,
-                "minted_at": minted_at,
+                "minted_at": "",
               },
               f,
               indent=2,
             )
-          print(f"state: run={state['run_number']} env={environment_id} host={tunnel_host}")
+          print(f"state: run={state['run_number']} env={environment_id}")
           EOF
 
       - name: Save extra project workspaces
@@ -1772,30 +1262,6 @@ jobs:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
           key: t3-browser-${{ github.run_number }}
 
-      - name: Save encrypted Tailscale certs
-        id: tailscale_certs_enc
-        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
-        continue-on-error: true
-        env:
-          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-        run: bash "$GITHUB_WORKSPACE/scripts/t3-tailscale-certs.sh" backup
-
-      - name: Upload encrypted Tailscale certs (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.tailscale_certs_enc.outputs.artifact_have == '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: tailscale-certs-enc
-          path: tailscale-certs.tar.enc
-          if-no-files-found: warn
-          retention-days: 1
-
-      - name: Save encrypted Tailscale certs to cache
-        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.tailscale_certs_enc.outputs.cache_have == '1'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ github.workspace }}/.tailscale-certs-restore/tailscale-certs.tar.enc
-          key: t3-tailscale-certs-${{ github.run_number }}
-
       # Safe when OTHER_LIVE <= 1 because KEEP_GENERATIONS=2 preserves prior + just-saved.
       - name: Prune superseded T3 caches and artifacts
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -1816,7 +1282,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/t3-storage-prune.sh"
 
       - name: Self-chain next run
-        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.handoff_guard.outcome == 'success' && steps.tunnel.outcome == 'success' && steps.tunnel.outputs.host != ''
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.handoff_guard.outcome == 'success' && steps.t3_serve.outcome == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.PAT }}
