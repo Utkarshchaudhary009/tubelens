@@ -62,17 +62,18 @@
 # {tunnel_host, environment_id, minted_at} and scrubbed ~/.t3 snapshots
 # (keys matching token/auth/secret/password/etc. removed before persisting)
 # into encrypted cache key t3-state-enc-<run_number> AND t3-state-enc artifact (7d), plus
-# the whole ~/.t3/userdata/statev2.sqlite snapshotted via `.backup` and
-# encrypted with the tunnel bearer (TUNNEL_UPDATE_TOKEN) as the openssl
-# passphrase -> statev2.sqlite.enc in the private t3-sqlite-enc artifact
-# (1d) AND the t3-sqlite-<run_number> cache (restore-key prefix t3-sqlite-,
-# so chain gaps past the 1d artifact retention still find a backup). T3
+# the whole ~/.t3/userdata/statev2.sqlite snapshotted via `.backup`,
+# compressed with zstd -3 (fallback gzip -3), and encrypted with
+# TUNNEL_UPDATE_TOKEN -> statev2.sqlite.zst.enc in the private t3-sqlite-enc
+# artifact (1d) AND the t3-sqlite-<run_number> cache (restore-key prefix
+# t3-sqlite-, backward-compatible with legacy uncompressed statev2.sqlite.enc)
+# via scripts/t3-sqlite-enc.sh. T3
 # >= 0.1.x uses statev2.sqlite as its live DB; the legacy state.sqlite is
 # no longer backed up or carried forward (it is deleted on the runner so a
 # missing statev2 backup falls back to a clean identity instead of
 # re-importing a stale V1 snapshot). The next chained run RESTORES that
 # encrypted cache at job start (exact key t3-state-enc-<prev run> via the
-# t3-state-enc- restore-key prefix, with a one-time legacy t3-work- fallback),
+# t3-state-enc- restore-key prefix),
 # `git apply work.patch || true`, copies the snapshots
 # back to ~/.t3 (best-effort), restores ~/.t3/userdata/environment-id from
 # t3-runtime.json (so client-side grants keyed by environmentId, including
@@ -186,6 +187,13 @@
 # `t3 serve` (cache first, prior-run artifact fallback). Only the encrypted
 # archive leaves the runner. Fail-open; a run that never opened the browser
 # keeps the prior backup instead of overwriting it.
+#
+# Worktrees under ~/.t3/worktrees/*/* (all repos and both t3-* and legacy
+# t3code-* names) are compressed with zstd -3 (fallback gzip -3) and encrypted
+# with TUNNEL_UPDATE_TOKEN by scripts/t3-worktrees-enc.sh into the private
+# t3-worktrees-enc artifact (1d) AND t3-worktrees-<run_number> cache — no
+# backup/* branches are pushed to origin, and T3 Code's own storageCleanup
+# manages worktree lifecycle.
 #
 # STORAGE PRUNE (generation-based, never age-based): every run writes a full
 # encrypted sqlite cache + artifact, so scripts/t3-storage-prune.sh runs at
@@ -728,14 +736,10 @@ jobs:
           exit 1
 
 
-      # NOTE: t3 worktrees (~/.t3/worktrees/tubelens/t3code-*) are backed up
-      # to origin backup/t3code/* branches on every run (save step below)
-      # and recreated here via `git worktree add` (restore step below).
-      # Deleting a worktree via scripts/t3-worktree-delete.sh (which also
-      # deletes its backup branch from origin) is final; without its backup
-      # branch there is nothing to restore. If the helper reports that the
-      # remote backup-branch deletion failed, re-run it — restore
-      # recreates any surviving backup/t3code/* ref (fail-open).
+      # NOTE: t3 worktrees (~/.t3/worktrees/*/*) are compressed and encrypted
+      # by scripts/t3-worktrees-enc.sh into the t3-worktrees-enc artifact and
+      # t3-worktrees-<run_number> cache (no backup/t3code/* branches on origin).
+      # T3 Code's own storageCleanup handles worktree deletion/lifecycle.
       - name: Restore encrypted T3 state (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -754,25 +758,6 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-state-enc.sh" restore
-
-      # One-time transition fallback: read legacy plaintext t3-work-* cache
-      # only if no encrypted t3-state-enc backup exists yet. Never saves back
-      # to t3-work-* (new saves are encrypted only).
-      - name: Restore prior work.patch + state.json (legacy fallback)
-        if: steps.handoff_guard.outputs.yield != '1' && steps.t3_state_restore.outputs.restored != '1'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            work.patch
-            state.json
-            t3-runtime.json
-            server-runtime.json
-            settings.json
-            caches/opencode.json
-            .t3-projects
-          key: t3-work-${{ github.run_number }}
-          restore-keys: |
-            t3-work-
 
       - name: Apply restored work.patch
         if: steps.handoff_guard.outputs.yield != '1'
@@ -875,127 +860,27 @@ jobs:
           EOF
           echo "t3 runtime files restored (best-effort)."
 
-      # Best-effort restore of the previous run's encrypted sqlite backups
-      # via cache (exact key t3-sqlite-<this run> misses; the t3-sqlite-
-      # prefix then matches the newest prior run). Fail-open: a miss just
-      # means the artifact step below may still supply the backup. Only the
-      # encrypted *.sqlite.enc files ever enter the cache — never plaintext.
+      # Best-effort restore of the previous run's encrypted (and compressed)
+      # sqlite backup via cache, falling back to the prior-run t3-sqlite-enc
+      # artifact inside scripts/t3-sqlite-enc.sh. Backward-compatible with
+      # legacy uncompressed statev2.sqlite.enc backups. Fail-open throughout.
       - name: Restore encrypted sqlite (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
+          path: ${{ github.workspace }}/.sqlite-restore
           key: t3-sqlite-${{ github.run_number }}
           restore-keys: |
             t3-sqlite-
 
-      # Best-effort download of the previous run's encrypted sqlite backup
-      # artifact. NOTE: actions/download-artifact without run-id only reads
-      # the CURRENT run — whose backup is uploaded later in this same run —
-      # so it always misses; fetch from a PRIOR run via `gh run download
-      # -n t3-sqlite-enc` instead. Fail-open (continue-on-error + the
-      # decrypt step never exits 1); single-mint flow untouched.
-      - name: Download encrypted sqlite backup (prior run artifact)
+      - name: Restore encrypted sqlite (statev2)
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
         env:
-          PAT_TOKEN: ${{ secrets.PAT }}
-          FALLBACK_TOKEN: ${{ github.token }}
-        run: |
-          DIR="$GITHUB_WORKSPACE/.sqlite-restore"
-          mkdir -p "$DIR" || true
-          # statev2.sqlite is T3's live DB, so only its presence means the
-          # cache actually carried current state; otherwise fall through to
-          # the artifact, which may hold a complete backup.
-          if [ -s "$DIR/statev2.sqlite.enc" ]; then
-            echo "Cache already supplied statev2.sqlite.enc; skipping artifact download."
-            exit 0
-          fi
-          if [ -n "$PAT_TOKEN" ]; then
-            GH_TOKEN="$PAT_TOKEN"
-          else
-            GH_TOKEN="$FALLBACK_TOKEN"
-          fi
-          export GH_TOKEN
-          if [ -z "$GH_TOKEN" ]; then
-            echo "No token available; skipping sqlite artifact download (fail-open)."
-            exit 0
-          fi
-          ME="${{ github.run_id }}"
-          IDS="$(gh run list --workflow remote-t3.yml --limit 10 --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
-          for ID in $IDS; do
-            if [ "$ID" = "$ME" ]; then
-              continue
-            fi
-            if gh run download "$ID" -n t3-sqlite-enc -D "$DIR" 2>/dev/null \
-              && [ -s "$DIR/statev2.sqlite.enc" ]; then
-              echo "Downloaded t3-sqlite-enc from prior run $ID."
-              chmod 600 "$DIR"/*.sqlite.enc 2>/dev/null || true
-              exit 0
-            fi
-          done
-          echo "No prior t3-sqlite-enc artifact found; starting with fresh identity (fail-open)."
-          exit 0
-
-      # Decrypt statev2.sqlite.enc (passphrase = TUNNEL_UPDATE_TOKEN) back
-      # to ~/.t3/userdata/ BEFORE `t3 serve` starts. statev2 is T3's live
-      # DB; the legacy state.sqlite is removed so a missing backup starts a
-      # fresh identity instead of importing a stale V1 snapshot. Fail-open:
-      # missing token/artifact, corrupt backup, or decrypt failure just
-      # means a fresh identity — always `exit 0`. openssl only (-pass env:
-      # keeps the passphrase out of ps/logs); no gpg path.
-      - name: Restore encrypted sqlite (statev2)
-        if: steps.handoff_guard.outputs.yield != '1'
-        env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-        run: |
-          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
-          fi
-          umask 077
-          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            echo "TUNNEL_UPDATE_TOKEN not set; skipping sqlite restore (fresh identity, fail-open)."
-            exit 0
-          fi
-          if ! command -v openssl >/dev/null 2>&1; then
-            echo "openssl missing; skipping sqlite restore (fresh identity, fail-open)."
-            exit 0
-          fi
-          mkdir -p ~/.t3/userdata || true
-          rm -f ~/.t3/userdata/state.sqlite ~/.t3/userdata/state.sqlite-wal ~/.t3/userdata/state.sqlite-shm
-          RESTORED=0
-          for NAME in statev2.sqlite; do
-            ENC="$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc"
-            if [ ! -s "$ENC" ]; then
-              echo "No $NAME.enc backup; skipping."
-              continue
-            fi
-            TMP="/tmp/$NAME.dec"
-            rm -f "$TMP"
-            if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$ENC" -out "$TMP" 2>/dev/null || [ ! -s "$TMP" ]; then
-              echo "$NAME.enc decrypt failed (wrong token or corrupt backup); skipping."
-              rm -f "$TMP"
-              continue
-            fi
-            if [ "$(head -c 16 "$TMP" 2>/dev/null)" != "SQLite format 3" ]; then
-              echo "$NAME.enc decrypted to a non-sqlite file; discarding."
-              rm -f "$TMP"
-              continue
-            fi
-            cp "$TMP" "$HOME/.t3/userdata/$NAME"
-            rm -f "$HOME/.t3/userdata/$NAME-wal" "$HOME/.t3/userdata/$NAME-shm" "$TMP"
-            chmod 600 "$HOME/.t3/userdata/$NAME"
-            echo "Restored encrypted sqlite backup to ~/.t3/userdata/$NAME."
-            RESTORED=1
-          done
-          if [ "$RESTORED" = "0" ]; then
-            echo "No encrypted sqlite backup restored; starting with fresh identity."
-          fi
-          # Visibility for future data-loss reports: statev2 is the live DB.
-          ls -l "$HOME/.t3/userdata/statev2.sqlite" 2>/dev/null || true
-          if [ ! -s "$HOME/.t3/userdata/statev2.sqlite" ]; then
-            echo "::warning::No statev2.sqlite restored; starting with a fresh identity (legacy state.sqlite removed)."
-          fi
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-sqlite-enc.sh" restore
 
       # Best-effort restore of the previous run's encrypted Antigravity auth
       # backup via cache (exact key t3-antigravity-<run>-<attempt> misses;
@@ -1201,62 +1086,36 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-tailscale-certs.sh" restore
 
-      # Best-effort recreate of t3 worktrees from the origin
-      # backup/t3code/* branches saved by prior runs. Fail-open: missing
-      # branches, fetch failures, or `git worktree add` errors just mean
-      # empty-dir fallback / no worktrees — always `exit 0`. Runs before
-      # `t3 serve` so the restored absolute paths
-      # (~/.t3/worktrees/tubelens/t3code-<ID>) match what statev2.sqlite
-      # recorded in `worktree_path`.
-      - name: Restore t3 worktrees from backup branches
-        if: steps.handoff_guard.outputs.yield != '1'
-        run: |
-          mkdir -p ~/.t3/worktrees/tubelens || true
-          git fetch origin '+refs/heads/backup/t3code/*:refs/remotes/origin/backup/t3code/*' || true
-          REFS="$(git for-each-ref --format='%(refname:short)' 'refs/remotes/origin/backup/t3code/*' 2>/dev/null || true)"
-          if [ -z "$REFS" ]; then
-            echo "No backup/t3code branches to restore."
-            exit 0
-          fi
-          for REF in $REFS; do
-            ID="${REF#origin/backup/t3code/}"
-            if [ -z "$ID" ]; then
-              continue
-            fi
-            case "$ID" in
-              *[!A-Za-z0-9_-]*)
-                echo "Skipping unexpected backup ref (unsafe ID): $REF"
-                continue
-                ;;
-            esac
-            WT="$HOME/.t3/worktrees/tubelens/t3code-$ID"
-            if [ -d "$WT" ]; then
-              echo "Worktree already exists: $WT; skipping."
-              continue
-            fi
-            if git worktree add "$WT" -B "t3code/$ID" "$REF" 2>/dev/null; then
-              echo "Restored worktree $WT from $REF."
-              # `worktree add -B` with a remote-tracking start point sets it
-              # as upstream; clear it so plain `git pull/push` in the
-              # worktree never targets the machine-only backup ref.
-              git -C "$WT" branch --unset-upstream "t3code/$ID" 2>/dev/null || true
-            else
-              echo "git worktree add failed for $WT ($REF); creating empty dir fallback (fail-open)."
-              mkdir -p "$WT" || true
-            fi
-          done
-          exit 0
-
       # Recreate every T3 project root that statev2.sqlite still references but
       # this fresh runner never received: clone extra repos back from origin,
       # re-apply their saved diffs, and `mkdir -p` local-only roots. Runs after
-      # the sqlite restore and before `t3 serve`, so T3 never starts with a
-      # "Workspace folder missing" project.
+      # the sqlite restore and before worktree restore / `t3 serve`.
       - name: Restore extra project workspaces (recreate missing roots)
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         env:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" restore
+
+      # Restore all live T3 worktrees (~/.t3/worktrees/*/*) from compressed,
+      # encrypted cache/artifact (replaces legacy backup/t3code/* branches).
+      # Runs after extra project workspaces are cloned and before `t3 serve`.
+      - name: Restore encrypted T3 worktrees (cache)
+        if: steps.handoff_guard.outputs.yield != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.worktrees-restore
+          key: t3-worktrees-${{ github.run_number }}
+          restore-keys: |
+            t3-worktrees-
+
+      - name: Restore encrypted T3 worktrees
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-worktrees-enc.sh" restore
 
       - name: Start t3 serve (port 3773)
         if: steps.handoff_guard.outputs.yield != '1'
@@ -2044,7 +1903,7 @@ jobs:
           # are carried separately via the cache/artifact paths below, and
           # including them would make `git apply` fail on the next chained
           # run (restored files already exist). Real work still diffs fully.
-          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!.sqlite-restore' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!tailscale-certs.tar.enc' ':!.tailscale-certs-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!statev2.sqlite.*.enc' ':!.sqlite-restore' ':!.worktrees-restore' ':!t3-worktrees.tar.*.enc' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!tailscale-certs.tar.enc' ':!.tailscale-certs-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           # Snapshot t3 runtime files for the next chained run (best-effort,
           # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
@@ -2159,56 +2018,33 @@ jobs:
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" backup
 
-      # Best-effort backup of t3 worktrees so the next chained run can
-      # recreate the exact ~/.t3/worktrees/tubelens/t3code-* paths that
-      # statev2.sqlite references in `worktree_path`. Uncommitted
-      # (staged/unstaged/untracked-but-unignored) changes are snapshotted
-      # into a machine-only backup commit first, because `git push`
-      # transfers only HEAD. Gitignored files (build output, regenerable)
-      # and the secret-bearing paths below are intentionally excluded.
-      # Fail-open: no worktrees or push failures just mean the prior
-      # backup state is restored — always `exit 0`, never fails the job.
-      - name: Save t3 worktrees to backup branches
+      # Compress + encrypt all live T3 worktrees (~/.t3/worktrees/*/*) into
+      # t3-worktrees-enc artifact + t3-worktrees-<run_number> cache instead of
+      # pushing backup/t3code/* branches to origin. Never deletes worktrees
+      # (T3 Code's storageCleanup manages their lifecycle). Fail-open.
+      - name: Save encrypted T3 worktrees
+        id: worktrees_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
-        run: |
-          for WT in ~/.t3/worktrees/tubelens/t3code-*; do
-            [ -d "$WT" ] || continue
-            git -C "$WT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
-            BN="$(basename "$WT")"
-            ID="${BN#t3code-}"
-            if [ -z "$ID" ] || [ "$ID" = "$BN" ]; then
-              echo "Skipping unexpected worktree dir: $WT"
-              continue
-            fi
-            case "$ID" in
-              *[!A-Za-z0-9_-]*)
-                echo "Skipping unexpected worktree dir (unsafe ID): $WT"
-                continue
-                ;;
-            esac
-            echo "Backing up worktree $WT -> origin backup/t3code/$ID"
-            # `git push` transfers only HEAD, so snapshot uncommitted work
-            # (staged/unstaged/untracked-but-unignored) into a machine-only
-            # backup commit first; backup refs are never merged. Mirrors
-            # the work.patch `:!` exclusions so secret-bearing files
-            # (.env, runtime snapshots) never land in the backup branch.
-            # Fail-open throughout.
-            if ! git -C "$WT" diff --quiet HEAD -- 2>/dev/null || [ -n "$(git -C "$WT" ls-files --others --exclude-standard 2>/dev/null)" ]; then
-              git -C "$WT" -c user.name="t3-backup" -c user.email="t3-backup@localhost" add -A -- . ':!settings.json' ':!server-runtime.json' ':!caches/opencode.json' ':!.env' ':!.env.local' 2>/dev/null || true
-              if git -C "$WT" -c user.name="t3-backup" -c user.email="t3-backup@localhost" commit -m "t3 backup: snapshot uncommitted work" --no-verify 2>/dev/null; then
-                echo "Snapshotted uncommitted changes in $WT."
-              else
-                echo "No snapshottable changes in $WT (only excluded files differ, or commit failed; continuing)."
-              fi
-            fi
-            if git -C "$WT" push origin "HEAD:backup/t3code/$ID" --force-with-lease 2>/dev/null; then
-              echo "Backed up $WT."
-            else
-              echo "WARNING: backup push failed for $WT (fail-open; next run restores the prior backup state)."
-            fi
-          done
-          echo "Worktree backup done (fail-open)."
-          exit 0
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-worktrees-enc.sh" backup
+
+      - name: Upload encrypted T3 worktrees (private)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.worktrees_enc.outputs.have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-worktrees-enc
+          path: ${{ steps.worktrees_enc.outputs.artifact_path }}
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted T3 worktrees to cache
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.worktrees_enc.outputs.have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.worktrees-restore
+          key: t3-worktrees-${{ github.run_number }}
 
       - name: Save encrypted T3 state
         id: t3_state_enc
@@ -2234,107 +2070,31 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Snapshot the sqlite DB (statev2.sqlite = T3's live DB; legacy
-      # state.sqlite is no longer backed up) via `.backup` to a temp file —
-      # never the live files: `t3 serve` keeps writing, so checkpoint +
-      # raw-copy risks a torn DB — then encrypt each snapshot with the
-      # tunnel bearer as the openssl passphrase (-pass env: keeps it out of
-      # ps/logs; openssl only, no gpg). Fail-open: missing token/tooling or
-      # encrypt failure just skips that DB's backup (fresh identity next
-      # run). Only *.sqlite.enc leaves the runner — never the plaintext DBs,
-      # -wal/-shm, or userdata/secrets/*.
+      # Snapshot, compress (zstd -3, fallback gzip -3), and encrypt
+      # statev2.sqlite via scripts/t3-sqlite-enc.sh. Only encrypted blobs
+      # leave the runner. Fail-open throughout.
       - name: Save encrypted sqlite (statev2)
         id: sqlite_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
         env:
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-        run: |
-          if [ -n "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            echo "::add-mask::$TUNNEL_UPDATE_TOKEN"
-          fi
-          umask 077
-          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
-            echo "TUNNEL_UPDATE_TOKEN not set; skipping encrypted sqlite backup (fail-open)."
-            exit 0
-          fi
-          if ! command -v openssl >/dev/null 2>&1; then
-            echo "openssl missing; skipping encrypted sqlite backup (fail-open)."
-            exit 0
-          fi
-          mkdir -p "$GITHUB_WORKSPACE/.sqlite-restore" || true
-          HAVE=0
-          for NAME in statev2.sqlite; do
-            DB="$HOME/.t3/userdata/$NAME"
-            OUT="$GITHUB_WORKSPACE/$NAME.enc"
-            if [ ! -s "$DB" ]; then
-              echo "No $NAME to back up; skipping."
-              continue
-            fi
-            TMP="$(mktemp "/tmp/$NAME-backup-XXXXXX" 2>/dev/null || echo "/tmp/$NAME-backup")"
-            rm -f "$TMP"
-            if command -v sqlite3 >/dev/null 2>&1; then
-              sqlite3 "$DB" ".backup main '$TMP'" 2>/dev/null \
-                || echo "sqlite3 .backup failed for $NAME; trying python fallback (fail-open)."
-            fi
-            if [ ! -s "$TMP" ] && command -v python3 >/dev/null 2>&1; then
-              python3 - "$DB" "$TMP" <<'EOF' 2>/dev/null || echo "python sqlite backup failed for $NAME (fail-open)."
-          import sqlite3, sys
-          src = sqlite3.connect(sys.argv[1])
-          dst = sqlite3.connect(sys.argv[2])
-          with dst:
-            src.backup(dst)
-          src.close()
-          dst.close()
-          EOF
-            fi
-            if [ ! -s "$TMP" ]; then
-              echo "Could not snapshot $NAME; skipping backup (fail-open)."
-              rm -f "$TMP"
-              continue
-            fi
-            rm -f "$OUT"
-            if openssl enc -aes-256-cbc -pbkdf2 -pass env:TUNNEL_UPDATE_TOKEN -in "$TMP" -out "$OUT" 2>/dev/null && [ -s "$OUT" ]; then
-              echo "Encrypted $NAME backup with openssl."
-            else
-              echo "$NAME encrypt failed; skipping backup (fail-open)."
-              rm -f "$OUT" "$TMP"
-              continue
-            fi
-            rm -f "$TMP"
-            chmod 600 "$OUT"
-            ls -l "$OUT"
-            # Mirror to the cache path (actions/cache keys on path, so restore
-            # and save must use the same one). Fail-open: copy failure just
-            # means the cache save below has nothing to store for this file.
-            cp "$OUT" "$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc" 2>/dev/null \
-              || echo "cache-path copy failed for $NAME; artifact backup still uploaded (fail-open)."
-            chmod 600 "$GITHUB_WORKSPACE/.sqlite-restore/$NAME.enc" 2>/dev/null || true
-            HAVE=1
-          done
-          if [ "$HAVE" = "1" ]; then
-            echo "have=1" >> "$GITHUB_OUTPUT"
-          fi
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-sqlite-enc.sh" backup
 
       - name: Upload encrypted sqlite (private)
-        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.sqlite_enc.outputs.have == '1'
         uses: actions/upload-artifact@v4
         with:
           name: t3-sqlite-enc
-          path: statev2.sqlite.enc
+          path: ${{ steps.sqlite_enc.outputs.artifact_path }}
           if-no-files-found: warn
           retention-days: 1
 
-      # Cache copy of the encrypted backups so a >1d chain gap still finds a
-      # backup via the t3-sqlite- restore-key prefix (the artifact above is
-      # only 1d). Same paths the restore step reads
-      # (.sqlite-restore/*.sqlite.enc) — cache keys on path, so a mismatch
-      # would never hit. Runs only when the save step actually produced at
-      # least one *.sqlite.enc (missing paths would fail the save).
       - name: Save encrypted sqlite to cache
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.sqlite_enc.outputs.have == '1'
         uses: actions/cache/save@v4
         with:
-          path: ${{ github.workspace }}/.sqlite-restore/statev2.sqlite.enc
+          path: ${{ github.workspace }}/.sqlite-restore
           key: t3-sqlite-${{ github.run_number }}
 
       # Snapshot Antigravity (Google provider) OAuth tokens + ACP/CLI auth
@@ -2555,9 +2315,10 @@ jobs:
           path: ${{ github.workspace }}/.tailscale-certs-restore/tailscale-certs.tar.enc
           key: t3-tailscale-certs-${{ github.run_number }}
       # Keep Actions storage bounded by pruning superseded backup generations
-      # (never by age: the newest copy per stream+branch survives even if it is
-      # months old). Skips when another remote-t3 run is active so we never
-      # delete backups while a successor is restoring them. Fail-open.
+      # (never by age: the newest 2 copies per stream+branch survive even if
+      # months old). Allowed during normal 1-successor handoff (OTHER_LIVE<=1)
+      # because KEEP_GENERATIONS=2 always preserves both the previous and just-
+      # saved generations while the successor restores. Fail-open.
       - name: Prune superseded T3 caches and artifacts
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
@@ -2570,8 +2331,8 @@ jobs:
           if [ -n "${GH_TOKEN:-}" ]; then
             OTHER_LIVE="$(gh run list --workflow remote-t3.yml --limit 20 --json databaseId,status --jq '[.[] | select((.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested") and .databaseId != '"${ME}"')] | length' 2>/dev/null || echo 0)"
           fi
-          if [ "${OTHER_LIVE:-0}" -gt 0 ] 2>/dev/null; then
-            echo "Another remote-t3 run is active ($OTHER_LIVE); skipping prune to avoid racing restore."
+          if [ "${OTHER_LIVE:-0}" -gt 1 ] 2>/dev/null; then
+            echo "Multiple other remote-t3 runs are active ($OTHER_LIVE); skipping prune to avoid racing restore."
             exit 0
           fi
           bash "$GITHUB_WORKSPACE/scripts/t3-storage-prune.sh"

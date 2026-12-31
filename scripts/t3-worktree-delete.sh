@@ -6,8 +6,9 @@
 # helper removes the worktree AND its backup branch so the work cannot be
 # restored via `git worktree add -b ... origin/backup/...`. Delete is final.
 #
-# remote-t3.yml only ever restores work.patch/state.json — never worktrees —
-# so nothing here can be undone by re-running that workflow.
+# remote-t3.yml persists live worktrees via scripts/t3-worktrees-enc.sh
+# (compressed encrypted artifacts/caches, never backup/t3code/* branches).
+# Once removed here, the worktree will not be included in subsequent backups.
 #
 # Usage:
 #   scripts/t3-worktree-delete.sh <ID>
