@@ -1,258 +1,26 @@
-# remote-t3 — persistent T3 remote-dev behind a free Cloudflare quick tunnel.
+# remote-t3 — ephemeral T3 remote-dev behind Tailscale Serve/Funnel or Cloudflare Quick Tunnel.
 #
-# Trigger: scheduled every 5 hours (UTC) or manually from Actions. Supports
-# safe 2-runner make-before-break handoff (zero lost messages): a successor
-# pre-warms tools/caches concurrently while the live runner keeps serving,
-# signals t3-handoff-ready-<old_id>, waits for the old runner to stop
-# `t3 serve` + save fresh state + exit, then restores and boots in ~15s.
-# The job runs
-# `t3 serve` (global t3 CLI binary), exposes :3773 via cloudflared, publishes the pairing URL
-# once, then idles 5 hours (300 min) on a plain sleep keepalive so the tunnel
-# and `t3 serve` stay up for already-paired devices (job budget 360 min).
-#
-# CRITICAL OTP catch (live probe): `t3 serve` prints
-#   Connection string: http://127.0.0.1:3773
-#   Token: <16 chars from 23456789ABCDEFGHJKLMNPQRSTUVWXYZ, ~5min TTL>
-#   Pairing URL: http://127.0.0.1:3773/pair#token=<code>
-# The #token= fragment NEVER reaches any server — the browser consumes it
-# locally and auto-pairs. There is NO --auth-token flag (removed upstream)
-# and NO short numeric OTP, so this workflow captures the FULL pairing URL,
-# host-swaps 127.0.0.1 -> <tunnel-host>, and POSTs the whole thing
-# (fragment included) to the `t3` tunnel slot. /dev/t3 redirects to that
-# stored URL verbatim; redirecting to the bare tunnel root would land on
-# manual token entry instead.
-#
-# Secrets (repo Settings -> Secrets and variables -> Actions):
-#   TUNNEL_UPDATE_TOKEN — bearer for POST /api/v1/tunnel-url (best-effort;
-#     published to https://tubelens-neon.vercel.app/dev/t3). Always $TUNNEL_UPDATE_TOKEN.
-#     Never put BLOB_READ_WRITE_TOKEN here — publishing goes through the API.
-#   PAT — repo PAT with Actions read/write (see unit-test.yml convention)
-#     for the handoff-guard self-cancel, pre-warm dispatch, and self-chain
-#     (`gh workflow run`; the GITHUB_TOKEN cannot trigger another workflow).
-#   TAILSCALE_AUTHKEY — optional Tailscale auth key (reusable + ephemeral)
-#     or OAuth client secret (`tskey-client-...`). When set, exposes :3773 on
-#     a permanent `https://<hostname>.<tailnet>.ts.net` URL via Tailscale Serve
-#     (or Funnel when repo variable `TAILSCALE_FUNNEL` is `true`). Fail-open:
-#     falls back to a Cloudflare quick tunnel on error or when unset.
-#   TAILSCALE_HOSTNAME (var, default `t3-runner`), TAILSCALE_FUNNEL (var,
-#     default `false`), TAILSCALE_TAGS (var, default `tag:t3-runner`, used
-#     with OAuth `tskey-client-*` keys) — optional Tailscale overrides.
-#   VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID — optional Vercel CLI
-#     wiring for the pre-publish `vercel inspect` diagnostic. Fail-open:
-#     when any is absent the diagnostic is skipped and the existing
-#     PAT/Blob publish flow works unchanged.
-#   MONID_API_KEY — optional Monid key (format monid_<stage>_<secret>) for the
-#     @monid-ai/cli free social/tool endpoints (sft /free/*). The CLI is
-#     installed every run; when the secret is present it is registered and
-#     activated in the local credential store (~/.config/monid, recreated per
-#     fresh runner). Fail-open: absent secret leaves the CLI installed but
-#     unauthenticated and never blocks `t3 serve`. The key is never written to
-#     cache/artifact — it is re-added from this secret each run.
-#   GOOGLE_ADC_JSON / GOOGLE_CLOUD_PROJECT / KAGGLE_API_TOKEN — optional Google
-#     ADC credentials (authorized_user JSON with Colab scopes), Colab quota
-#     project, and Kaggle API token for agent GPU compute. Restored from
-#     secrets every run by scripts/t3-colab-kaggle.sh into ~/.config/gcloud,
-#     ~/.config/opencode/bin, and ~/.kaggle — never into cache/artifact.
-#     Installs the official `google-colab-cli` (use `colab --auth=adc`) and
-#     `kaggle` CLIs; no MCP server. Fail-open when absent; never blocks `t3 serve`.
-#
-# Resume: the final step always saves `git diff` -> work.patch + run metadata
-# -> state.json (pairing #token= redacted; the full URL only ever lives in
-# the live POST; no plaintext pairing URL artifact is uploaded) + a safe t3-runtime.json
-# {tunnel_host, environment_id, minted_at} and scrubbed ~/.t3 snapshots
-# (keys matching token/auth/secret/password/etc. removed before persisting)
-# into encrypted cache key t3-state-enc-<run_number> AND t3-state-enc artifact (7d), plus
-# the whole ~/.t3/userdata/statev2.sqlite snapshotted via `.backup`,
-# compressed with zstd -3 (fallback gzip -3), and encrypted with
-# TUNNEL_UPDATE_TOKEN -> statev2.sqlite.zst.enc in the private t3-sqlite-enc
-# artifact (1d) AND the t3-sqlite-<run_number> cache (restore-key prefix
-# t3-sqlite-, backward-compatible with legacy uncompressed statev2.sqlite.enc)
-# via scripts/t3-sqlite-enc.sh. T3
-# >= 0.1.x uses statev2.sqlite as its live DB; the legacy state.sqlite is
-# no longer backed up or carried forward (it is deleted on the runner so a
-# missing statev2 backup falls back to a clean identity instead of
-# re-importing a stale V1 snapshot). The next chained run RESTORES that
-# encrypted cache at job start (exact key t3-state-enc-<prev run> via the
-# t3-state-enc- restore-key prefix),
-# `git apply work.patch || true`, copies the snapshots
-# back to ~/.t3 (best-effort), restores ~/.t3/userdata/environment-id from
-# t3-runtime.json (so client-side grants keyed by environmentId, including
-# voice/dictation destinations, stay valid on persistent origins), and
-# decrypts statev2.sqlite.enc back to
-# ~/.t3/userdata/ (best-effort, before `t3 serve`) so auth_sessions and
-# data carry forward. Artifact fallback: download and decrypt t3-state-enc
-# and `git apply work.patch` by hand. NEVER persisted in plaintext: userdata/secrets/*,
-# *-wal/-shm, userdata/logs/. The only sqlite copies that leave the runner
-# are the encrypted statev2.sqlite.enc files (never the raw DBs).
-# Antigravity (Google) OAuth tokens + provider state + ready model/auth caches
-# (~/.t3/userdata/providers/antigravity/*/{antigravity-acp,usage-home},
-# ~/.gemini/antigravity-cli/*, and authenticated ~/.t3/caches/antigravity*.json)
-# are archived and encrypted by
-# scripts/t3-antigravity-auth.sh with TUNNEL_UPDATE_TOKEN ->
-# antigravity-auth.tar.enc in the private antigravity-auth-enc artifact (1d)
-# AND t3-antigravity-<run_number>-<attempt> cache (restore-key prefix
-# t3-antigravity-).
-# Codex (OpenAI) auth (~/.codex/auth.json, managed shadow auth.json, custom
-# homePath/shadowHomePath/CODEX_HOME auth.json from settings.json, and
-# ~/.t3/userdata/secrets/provider-auth-<64hex>.bin) is similarly archived and
-# encrypted by scripts/t3-codex-auth.sh with TUNNEL_UPDATE_TOKEN ->
-# codex-auth.tar.enc in the private codex-auth-enc artifact (1d) AND
-# t3-codex-<run_number>-<attempt> cache (restore-key prefix t3-codex-).
-# Qoder auth (~/.qoder/.auth/{machine_id,user*}, settings.json, state.json,
-# mcp-oauth-tokens.json) is archived and encrypted by
-# scripts/t3-qoder-auth.sh with TUNNEL_UPDATE_TOKEN -> qoder-auth.tar.enc in
-# the private qoder-auth-enc artifact (1d) AND
-# t3-qoder-<run_number>-<attempt> cache (restore-key prefix t3-qoder-).
-# machine_id + user* are paired together because qodercli encrypts user* with
-# machine_id[:16].
-#
-# T3 issue tracker tokens (~/.t3/userdata/secrets/issue-tracker-*-token.bin,
-# e.g. Linear) and authenticated ACP auth caches
-# (~/.t3/caches/acp-auth-<64hex>.json with authenticated:true) are archived and
-# encrypted by scripts/t3-t3code-auth.sh with TUNNEL_UPDATE_TOKEN ->
-# t3code-auth.tar.enc in the private t3code-auth-enc artifact (1d) AND
-# t3-t3code-<run_number>-<attempt> cache (restore-key prefix t3-t3code-).
-#
-# Tailscale TLS certificates + ACME account key (/var/lib/tailscale/certs/
-# acme-account.key.pem and matched *.ts.net.{crt,key}) are archived and
-# encrypted by scripts/t3-tailscale-certs.sh with TUNNEL_UPDATE_TOKEN ->
-# tailscale-certs.tar.enc in the private tailscale-certs-enc artifact (1d) AND
-# t3-tailscale-certs-<run_number> cache (restore-key prefix
-# t3-tailscale-certs-) so ephemeral runners reuse their 90-day cert instead of
-# hitting Let's Encrypt's 5-cert/168h exact-hostname rate limit.
-#
-# T3 SPEECH / TRANSCRIPTION & READ-ALOUD MODELS: T3 downloads local STT
-# weights (~699 MB), local TTS weights (~181 MB Kokoro + ~18 MB espeak data),
-# and the audio.cpp Linux runtime (~51 MB) into ~/.t3/userdata/speech/.
-# Rather than consuming ~1 GB of the 10 GB Actions cache quota, the workflow
-# pre-seeds pinned Parakeet Unified EN 0.6B GGUF, Kokoro-82M Q8 GGUF,
-# espeak-ng-data, and the audio.cpp runtime (SHA256-verified, atomic
-# .part -> mv, fail-open) before `t3 serve`.
-#
-# GLOBAL OPENCODE CONFIG: edits to the global config (~/.config/opencode/
-# AGENTS.md, CLAUDE.md, opencode.json(c), skills/, agents/, commands/) live
-# outside the checkout, so scripts/t3-global-opencode.sh archives the
-# allowlist, encrypts it with TUNNEL_UPDATE_TOKEN -> global-opencode.tar.enc
-# in the private global-opencode-enc artifact (1d) AND the t3-global-
-# <run_number> cache (restore-key prefix t3-global-), and the next run
-# decrypts + allowlist-validates it back to ~/.config/opencode before
-# `t3 serve`. auth.json / node_modules / package*.json are never carried
-# (credentials stay in the sqlite/opencode caches; deps regenerate via the
-# opencode-ai install). Shared global skills live in ~/.agents/skills and
-# scripts/t3-shared-skills.sh symlinks them into OpenCode, Codex (preserving
-# ~/.codex/skills/.system/), and Antigravity (global + per-profile roots),
-# consolidating any newly created skills before backup (`find -H` carries them
-# inside global-opencode.tar.enc). Repo AGENTS.md + .opencode/skills/ +
-# .agents/skills/ need no help — they are versioned and always restored by
-# checkout/work.patch.
-#
-# BLOOD TOOLCHAIN: Blood projects (e.g. yt-blood) need the compiler from
-# anomalyco/blood, which a fresh runner does not have. The workflow installs
-# it every run with the official installer (SHA256-verified; skips the
-# download when the latest release is already installed) and exports
-# ~/.blood/bin via GITHUB_PATH so `t3 serve` + agents inherit `blood` on PATH.
-# Installed fresh each run (no Blood cache) to save ~5 GiB of Actions cache
-# quota and ~79s of restore/save overhead. Fail-open: installer failure warns
-# and never blocks
-# `t3 serve`.
-#
-# EXTRA PROJECT WORKSPACES: statev2.sqlite also lists projects whose roots are
-# NOT the tubelens checkout or a worktree (user repos cloned under
-# /home/runner/work/<repo>, plus local ~/.t3/scratch|projects roots). A fresh
-# runner has none of them, so T3 showed "Workspace folder missing" and
-# uncommitted work there was lost. scripts/t3-project-workspaces.sh closes the
-# gap: the save step records each extra repo's origin + a secret-excluded diff
-# in $GITHUB_WORKSPACE/.t3-projects (encrypted t3-state-enc cache + artifact), and
-# the restore step (before `t3 serve`) re-clones from origin, re-applies the
-# diff, and `mkdir -p`s any remaining local-only root. Fail-open.
-#
-# T3 BROWSER SANDBOX: Ubuntu 24.04 blocks unprivileged user namespaces
-# (kernel.apparmor_restrict_unprivileged_userns=1), which made T3's preview
-# browser fail with PreviewBrowserHost.usernsRestricted / sandboxBlocked.
-# The "Configure T3 browser sandbox" step runs `sudo t3 browser setup
-# --base-dir ~/.t3` before `t3 serve`, installing the AppArmor profile for
-# T3's downloaded chrome-headless-shell binary. Fail-open: if setup fails the
-# server still starts, only the embedded preview browser is affected.
-#
-# BROWSER PROFILES (encrypted, cross-restart): T3's preview browser stores
-# Chrome user data under ~/.t3/userdata/server-browser/profiles (cookies,
-# saved logins, history, profile metadata) plus reported-profiles.json, and
-# agent-browser stores saved sessions/auth state under ~/.agent-browser.
-# scripts/t3-browser-profiles.sh archives those allowlists (caches, crash
-# dumps, launchers, locks, logs, *-wal/-shm/-journal excluded; SQLite DBs
-# snapshotted via `.backup`), encrypts with TUNNEL_UPDATE_TOKEN ->
-# browser-profiles.tar.enc in the private browser-profiles-enc artifact (1d)
-# AND the t3-browser-<run_number> cache (restore-key prefix t3-browser-), and
-# the next run decrypts + allowlist-validates it back to $HOME before
-# `t3 serve` (cache first, prior-run artifact fallback). Only the encrypted
-# archive leaves the runner. Fail-open; a run that never opened the browser
-# keeps the prior backup instead of overwriting it.
-#
-# Worktrees under ~/.t3/worktrees/*/* (all repos and both t3-* and legacy
-# t3code-* names) are compressed with zstd -3 (fallback gzip -3) and encrypted
-# with TUNNEL_UPDATE_TOKEN by scripts/t3-worktrees-enc.sh into the private
-# t3-worktrees-enc artifact (1d) AND t3-worktrees-<run_number> cache — no
-# backup/* branches are pushed to origin, and T3 Code's own storageCleanup
-# manages worktree lifecycle.
-#
-# STORAGE PRUNE (generation-based, never age-based): every run writes a full
-# encrypted sqlite cache + artifact, so scripts/t3-storage-prune.sh runs at
-# the end and deletes only superseded T3 backup generations (keeping the
-# newest 2 per stream + branch). Because selection is by newest generation,
-# not by wall-clock age, a months-old "latest" backup is never deleted just
-# for being old; a copy is removed only after a newer backup exists. It only
-# touches t3-* cache prefixes and T3 artifact names — dependency weight
-# caches (caramel, kokoro, setup-python, bun) are untouched. Fail-open.
-#
-# ENCRYPTION KEY-REUSE TRADEOFF: the tunnel bearer (TUNNEL_UPDATE_TOKEN)
-# doubles as the openssl passphrase for *.sqlite.enc, antigravity-auth.tar.enc,
-# codex-auth.tar.enc, qoder-auth.tar.enc, t3code-auth.tar.enc,
-# global-opencode.tar.enc, and
-# browser-profiles.tar.enc (no second secret to manage). Rotating
-# TUNNEL_UPDATE_TOKEN invalidates older *.enc backups (decrypt just
-# fails fail-open -> fresh identity / re-login), which is safe. Short-lived
-# pairing tokens (~5min) are still re-minted fresh every run and are never
-# relied upon from the restored DB — only the 30d auth_sessions carry over.
-#
-# PAIRING TOKEN TTL (single mint): the /pair#token= fragment expires ~5 min
-# after minting (t3 pair default TTL 5m), so the workflow mints the pairing
-# URL ONCE at publish time (preferring a long-TTL `t3 pair --ttl 5h` mint
-# when that flag is supported, else the `t3 serve` log URL) and POSTs it to
-# the t3 slot a single time. Already-paired devices use the persistent
-# session and are unaffected by token expiry; only late/new pairings need a
-# fresh token, which means re-running the workflow. The keep-alive step is a
-# plain sleep loop — no re-mint, no re-POST (~23 Blob writes saved per run).
-# Any publish failure is fail-open: the tunnel stays up without uploading pairing
-# tokens to GitHub Actions artifacts.
-#
-# STALENESS SURFACING (no silent expiry): the single publish sets the slot's
-# server-set `updatedAt`, so /dev/t3 treats a record older than ~6 min as
-# stale and shows a warning page (with a manual click-through link,
-# fail-open) instead of redirecting into a dead token. A persistently stale
-# slot means re-run the workflow for a fresh pairing URL.
-#
-# MULTI-USER LIMITATION (documented, by design): the `t3` slot is a single
-# global pointer — concurrent publishers are last-writer-wins, runId names
-# the winner. The concurrency group + duplicate guard below keep accidental
-# double-runs to one survivor; intentional sharing still needs coordination.
-#
-# STOPPING the loop: the final step self-chains even on cancel, so cancel
-# alone restarts it — first Disable the workflow (Actions -> ... -> Disable
-# workflow), THEN cancel the run.
+# Non-obvious invariants (details live in scripts/t3-*.sh):
+#   - 2-runner handoff: successor pre-warms while primary serves, uploads encrypted
+#     t3-handoff-ready-<old_id>, waits for primary to stop `t3 serve` and save, then restores.
+#   - Pairing URL: `#token=` never reaches a server — publish the FULL URL (fragment included)
+#     to /api/v1/tunnel-url (`t3` / `t3-phone`), never bare host. Minted once per run (~5h TTL
+#     if supported, else ~5m serve-log URL); already-paired devices use persistent auth_sessions.
+#   - Secrets: `PAT` (Actions r/w) is required for self-chain/dispatch (GITHUB_TOKEN cannot
+#     trigger workflows). `TUNNEL_UPDATE_TOKEN` doubles as the openssl passphrase for *.enc
+#     (rotating it forces fresh identity / re-login, fail-open). Never store plaintext secrets,
+#     raw sqlite, *-wal/-shm, or logs in cache/artifact; never use BLOB_READ_WRITE_TOKEN here.
+#   - Stop loop: Disable the workflow first, then cancel (cancel alone self-chains).
+#   - Persistence: compressed sqlite (zstd, legacy-compatible) + worktrees (never pushed to
+#     origin; T3 storageCleanup owns lifecycle) + auth/config/browser/cert bundles;
+#     t3-storage-prune.sh keeps newest 2 generations per stream+branch.
+#   - Legacy state.sqlite is deleted on restore so a missing V2 backup starts clean.
 name: remote-t3
 
 on:
   schedule:
-    # Every 5 hours, UTC.
     - cron: "0 */5 * * *"
   workflow_dispatch:
-
-
-# No blocking concurrency group: a successor runner pre-warms stateless tools
-# and caches while the current runner stays live. `handoff_guard` caps active
-# runs at 2 (primary + successor) and ensures zero-lost-messages cutover by
-# having the predecessor stop `t3 serve` and finish saving before the successor
-# restores state.
 
 permissions:
   contents: read
@@ -285,13 +53,10 @@ jobs:
           persist-credentials: true
           token: ${{ secrets.PAT }}
 
-      # T3 remote envs want Node ^22.16 || ^23.11 || >=24.10 for `t3 serve`;
-      # agent-browser engines require Node >= 24, so pin 24 to satisfy both.
+      # Node 24 satisfies both `t3 serve` and agent-browser.
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      # Allow at most 2 concurrent remote-t3 runs: the live primary and one
-      # pre-warming successor. A 3rd+ duplicate yields without touching state.
       - name: Handoff guard (allow 1 live + 1 pre-warming successor)
         id: handoff_guard
         env:
@@ -305,7 +70,7 @@ jobs:
           fi
           export GH_TOKEN
           if [ -z "$GH_TOKEN" ]; then
-            echo "No token available; proceeding as primary (fail-open)."
+            echo "handoff_guard: no token; proceeding as primary"
             echo "role=primary" >> "$GITHUB_OUTPUT"
             echo "yield=0" >> "$GITHUB_OUTPUT"
             exit 0
@@ -316,31 +81,26 @@ jobs:
           OLDEST="$(printf '%s\n' "$SORTED" | head -n 1)"
           SECOND="$(printf '%s\n' "$SORTED" | sed -n '2p')"
           COUNT="$(printf '%s\n' "$SORTED" | wc -l | tr -d ' ')"
-          echo "Active remote-t3 runs ($COUNT): $(printf '%s' "$SORTED" | tr '\n' ' ')"
+          echo "active_runs($COUNT)=$(printf '%s' "$SORTED" | tr '\n' ' ')"
           if [ "$COUNT" -le 1 ] || [ "$ME" = "$OLDEST" ]; then
-            echo "Proceeding as primary runner ($ME)."
+            echo "role=primary me=$ME"
             echo "role=primary" >> "$GITHUB_OUTPUT"
             echo "yield=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$ME" = "$SECOND" ]; then
-            echo "Proceeding as pre-warming successor ($ME); will hand off from predecessor ($OLDEST)."
+            echo "role=successor me=$ME predecessor=$OLDEST"
             echo "role=successor" >> "$GITHUB_OUTPUT"
             echo "predecessor_id=$OLDEST" >> "$GITHUB_OUTPUT"
             echo "yield=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "Extra duplicate ($ME) while primary=$OLDEST and successor=$SECOND; yielding cleanly."
+          echo "yield=1 me=$ME primary=$OLDEST successor=$SECOND"
           echo "yield=1" >> "$GITHUB_OUTPUT"
-          gh run cancel "$ME" || echo "self-cancel API call failed; yielding anyway."
+          gh run cancel "$ME" || echo "self-cancel failed; yielding"
           sleep 5
           exit 0
 
-      # Pre-warm all stateless CLIs concurrently (single npm global install
-      # avoids cache lock contention while Codex, Antigravity, and cloudflared
-      # download in parallel). Exports bin dirs via GITHUB_PATH so `t3 serve`
-      # and agents inherit them. t3 + opencode are fail-closed; codex, agy,
-      # and monid remain fail-open.
       - name: Pre-warm CLI tools (parallel)
         if: steps.handoff_guard.outputs.yield != '1'
         env:
@@ -353,7 +113,6 @@ jobs:
           TMP="$(mktemp -d /tmp/t3-cli-prewarm-XXXXXX)"
           mkdir -p "$HOME/.local/bin"
 
-          # Job 1: Core npm CLI (t3 required; monid optional)
           (
             npm install --global t3@latest
             RC=$?
@@ -364,28 +123,23 @@ jobs:
           ) > "$TMP/npm.log" 2>&1 &
           PID_NPM=$!
 
-          # Job 2: Latest OpenCode CLI (v2 via official installer, required)
-          # NOTE: npm package `opencode-ai@latest` is stuck on v1.x (1.19.6);
-          # https://opencode.ai/install fetches the latest v2 release.
+          # Official installer fetches opencode v2 (npm opencode-ai@latest is stuck on v1.x).
           (
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
               https://opencode.ai/install | bash -s -- --no-modify-path
           ) > "$TMP/opencode.log" 2>&1 &
           PID_OC=$!
 
-          # Job 2: OpenAI Codex CLI (fail-open)
           (
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 180               https://chatgpt.com/codex/install.sh -o "$TMP/codex-install.sh"               && CODEX_NON_INTERACTIVE=1 sh "$TMP/codex-install.sh"
           ) > "$TMP/codex.log" 2>&1 &
           PID_CODEX=$!
 
-          # Job 3: Google Antigravity CLI (fail-open)
           (
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 180               https://antigravity.google/cli/install.sh -o "$TMP/agy-install.sh"               && bash "$TMP/agy-install.sh"
           ) > "$TMP/agy.log" 2>&1 &
           PID_AGY=$!
 
-          # Job 4: cloudflared (required)
           (
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 180               https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64               -o "$TMP/cloudflared"               && chmod +x "$TMP/cloudflared"               && sudo mv "$TMP/cloudflared" /usr/local/bin/cloudflared
           ) > "$TMP/cloudflared.log" 2>&1 &
@@ -397,16 +151,11 @@ jobs:
           RC_AGY=0; wait "$PID_AGY" || RC_AGY=$?
           RC_CF=0; wait "$PID_CF" || RC_CF=$?
 
-          echo "--- npm (t3 + monid) rc=$RC_NPM ---"
-          tail -n 15 "$TMP/npm.log" || true
-          echo "--- opencode rc=$RC_OC ---"
-          tail -n 15 "$TMP/opencode.log" || true
-          echo "--- codex rc=$RC_CODEX ---"
-          tail -n 10 "$TMP/codex.log" || true
-          echo "--- agy rc=$RC_AGY ---"
-          tail -n 10 "$TMP/agy.log" || true
-          echo "--- cloudflared rc=$RC_CF ---"
-          tail -n 10 "$TMP/cloudflared.log" || true
+          [ "$RC_NPM" -ne 0 ] && { echo "--- npm rc=$RC_NPM ---"; tail -n 15 "$TMP/npm.log" || true; }
+          [ "$RC_OC" -ne 0 ] && { echo "--- opencode rc=$RC_OC ---"; tail -n 15 "$TMP/opencode.log" || true; }
+          [ "$RC_CODEX" -ne 0 ] && { echo "--- codex rc=$RC_CODEX ---"; tail -n 10 "$TMP/codex.log" || true; }
+          [ "$RC_AGY" -ne 0 ] && { echo "--- agy rc=$RC_AGY ---"; tail -n 10 "$TMP/agy.log" || true; }
+          [ "$RC_CF" -ne 0 ] && { echo "--- cloudflared rc=$RC_CF ---"; tail -n 10 "$TMP/cloudflared.log" || true; }
           rm -rf "$TMP" || true
 
           if [ "$RC_NPM" -ne 0 ]; then
@@ -437,20 +186,10 @@ jobs:
           if command -v monid >/dev/null 2>&1 && monid --version >/dev/null 2>&1; then
             if [ -n "${MONID_API_KEY:-}" ]; then
               echo "::add-mask::$MONID_API_KEY"
-              monid keys add --key "$MONID_API_KEY" --label "remote-t3"                 || echo "monid keys add failed; CLI stays unauthenticated (fail-open)."
-              monid keys list --json || true
-            else
-              echo "MONID_API_KEY secret is not set; skipping Monid key registration (fail-open)."
+              monid keys add --key "$MONID_API_KEY" --label "remote-t3"                 || echo "::warning::monid keys add failed (fail-open)."
             fi
           fi
 
-
-      # agent-browser (Vercel Labs Rust CLI) drives headless Chrome for remote
-      # QA/dogfooding. Always install the latest release on every fresh
-      # runner, fetch Chrome-for-Testing with system libs (--with-deps needs
-      # sudo for apt on ubuntu-latest; intentionally fail-closed alongside
-      # opencode via set -euo pipefail), and verify the install with doctor
-      # before t3 serve starts.
       - name: Install agent-browser CLI
         if: steps.handoff_guard.outputs.yield != '1'
         run: |
@@ -459,19 +198,16 @@ jobs:
           NPM_GLOBAL_BIN="$(npm prefix --global)/bin"
           echo "$NPM_GLOBAL_BIN" >> "$GITHUB_PATH"
           export PATH="$NPM_GLOBAL_BIN:$PATH"
-          command -v agent-browser
           agent-browser --version
-          echo "Installing Chrome-for-Testing with system deps (fail-closed)..."
           sudo -E "$(command -v agent-browser)" install --with-deps
-          echo "--- doctor (offline, quick) ---"
+          DOCTOR_STATUS=0
           agent-browser doctor --offline --quick > /tmp/agent-browser-doctor.log 2>&1 || DOCTOR_STATUS=$?
-          head -n 30 /tmp/agent-browser-doctor.log || true
-          tail -n 30 /tmp/agent-browser-doctor.log || true
-          test "${DOCTOR_STATUS:-0}" -eq 0
-      # Blood (blood-lang.org, anomalyco/blood) is installed fresh each run
-      # (no Blood cache) to avoid ~5 GiB of Actions cache usage and ~79s of
-      # restore/save overhead. Official installer verifies SHA256. Fail-open:
-      # never blocks `t3 serve`.
+          if [ "$DOCTOR_STATUS" -ne 0 ]; then
+            echo "--- agent-browser doctor rc=$DOCTOR_STATUS ---"
+            cat /tmp/agent-browser-doctor.log || true
+            exit "$DOCTOR_STATUS"
+          fi
+
       - name: Install Blood toolchain
         if: steps.handoff_guard.outputs.yield != '1'
         run: |
@@ -481,16 +217,12 @@ jobs:
           mkdir -p "$HOME/.cache/blood" || true
           TMP="$(mktemp -d /tmp/blood-install-XXXXXX)"
           if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120               https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh               -o "$TMP/install.sh"             && sh "$TMP/install.sh"; then
-            command -v blood || true
             blood --version || echo "::warning::Blood installed but --version failed (fail-open)."
           else
             echo "::warning::Blood install failed; continuing without blood (fail-open)."
           fi
           rm -rf "$TMP" || true
 
-      # Build Steal CLI from source using Blood and log in via stdin when
-      # STEAL_API_KEY is configured (mode 0600 file, never on argv or logs).
-      # Bounded and fail-open so it never delays handoff readiness.
       - name: Install and authenticate Steal CLI (fail-open)
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
@@ -520,17 +252,11 @@ jobs:
           fi
           if [ -x "$STEAL_BIN" ] && [ -n "${STEAL_API_KEY:-}" ]; then
             echo "::add-mask::$STEAL_API_KEY"
-            if printf '%s\n' "$STEAL_API_KEY" | "$STEAL_BIN" auth login --no-verify >/dev/null 2>&1; then
-              echo "Steal CLI authenticated via STEAL_API_KEY secret (mode 0600, value not printed)."
-            else
+            if ! printf '%s\n' "$STEAL_API_KEY" | "$STEAL_BIN" auth login --no-verify >/dev/null 2>&1; then
               echo "::warning::steal auth login failed (fail-open)."
             fi
-          elif [ -z "${STEAL_API_KEY:-}" ]; then
-            echo "STEAL_API_KEY is not set; steal CLI left unauthenticated (fail-open)."
           fi
           exit 0
-
-
 
       - name: Check Z.AI key for GLM ACP (fail-open)
         if: steps.handoff_guard.outputs.yield != '1'
@@ -539,52 +265,36 @@ jobs:
         run: |
           set -uo pipefail
           if [ -z "${Z_AI_API_KEY:-}" ]; then
-            echo "Z_AI_API_KEY is not set; GLM ACP will be unauthenticated. Continuing (fail-open)."
+            echo "::warning::Z_AI_API_KEY unset; GLM ACP unauthenticated."
             exit 0
           fi
           echo "::add-mask::$Z_AI_API_KEY"
-          echo "Z_AI_API_KEY is present and masked; t3 serve will inherit it. Value not printed."
 
       - name: Check OpenCode key for remote agents (fail-open)
         if: steps.handoff_guard.outputs.yield != '1'
         run: |
           set -uo pipefail
           if [ -z "${OPENCODE_API_KEY:-}" ]; then
-            echo "OPENCODE_API_KEY is not set; remote opencode agents will be unauthenticated. Continuing (fail-open)."
+            echo "::warning::OPENCODE_API_KEY unset; remote opencode agents unauthenticated."
             exit 0
           fi
           echo "::add-mask::$OPENCODE_API_KEY"
-          echo "OPENCODE_API_KEY is present and masked; t3 serve will inherit it. Value not printed."
 
-      # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
-      # which makes T3's preview browser fail (usernsRestricted /
-      # sandboxBlocked). `t3 browser setup` installs and loads the AppArmor
-      # profile for T3's chrome-headless-shell binary. Fail-open: the server
-      # still starts if setup fails; only the preview browser is affected.
+      # Ubuntu 24.04 AppArmor blocks unprivileged userns; required for T3 preview browser.
       - name: Configure T3 browser sandbox (AppArmor userns)
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
         run: |
           set -uo pipefail
-          if ! command -v t3 >/dev/null 2>&1; then
-            echo "::warning::t3 CLI missing; skipping browser sandbox setup (fail-open)."
+          if ! command -v t3 >/dev/null 2>&1 || ! command -v sudo >/dev/null 2>&1; then
+            echo "::warning::t3 or sudo missing; skipping browser sandbox setup (fail-open)."
             exit 0
           fi
-          if ! command -v sudo >/dev/null 2>&1; then
-            echo "::warning::sudo missing; skipping T3 browser sandbox setup (fail-open)."
-            exit 0
-          fi
-          if sudo env "PATH=$PATH" t3 browser setup --base-dir "$HOME/.t3"; then
-            echo "T3 browser sandbox configured via AppArmor profile."
-          else
-            echo "::warning::t3 browser setup failed; T3 preview browser may stay sandbox-blocked (fail-open)."
-          fi
+          sudo env "PATH=$PATH" t3 browser setup --base-dir "$HOME/.t3" \
+            || echo "::warning::t3 browser setup failed; preview browser may stay sandbox-blocked (fail-open)."
           exit 0
 
-      # Pre-seed T3 Code local STT (Parakeet ~699 MB) and TTS (Kokoro ~181 MB,
-      # espeak data ~18 MB, audio.cpp Linux runtime ~51 MB) from pinned
-      # revisions with SHA256 verification instead of spending GitHub Actions
-      # cache quota. Atomic .part -> mv; fail-open.
+      # Pre-seed pinned SHA256-verified STT/TTS weights (~1 GB) instead of caching them.
       - name: Ensure T3 speech/transcription models
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
@@ -599,7 +309,6 @@ jobs:
             local dest="$MODELS_DIR/$file"
             local tmp="$dest.part.$$"
             if [ -s "$dest" ] && printf '%s  %s\n' "$sha" "$dest" | sha256sum -c --status 2>/dev/null; then
-              echo "Speech model already verified: $file"
               return 0
             fi
             rm -f "$tmp"
@@ -607,7 +316,7 @@ jobs:
               && printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c --status; then
               chmod 600 "$tmp"
               mv -f "$tmp" "$dest"
-              echo "Downloaded and verified speech model: $file"
+              echo "speech: fetched $file"
             else
               rm -f "$tmp"
               echo "::warning::Failed to download or verify speech model $file (fail-open)."
@@ -634,7 +343,7 @@ jobs:
           RUNTIME_LIB="$RUNTIME_DIR/libs/libaudiocpp.so.0.1.0"
           RUNTIME_DONE="$RUNTIME_DIR/.t3-complete"
           if [ -s "$RUNTIME_DONE" ] && [ -s "$RUNTIME_LIB" ]; then
-            echo "audio.cpp runtime already present: $RUNTIME_DIR"
+            :
           else
             RUNTIME_URL="https://github.com/pingdotgg/audio.cpp/releases/download/${AUDIO_CPP_TAG}/audio-${AUDIO_CPP_TAG}-lib-linux-x64-vulkan.tar.gz"
             RUNTIME_SHA="f8d7a4c78de278fa972f20e9056ed42f5195620c138c7e347cc058024913d1ab"
@@ -649,7 +358,7 @@ jobs:
               printf '%s' "$AUDIO_CPP_TAG" > "$RUNTIME_TMP/.t3-complete"
               rm -rf "$RUNTIME_DIR"
               mv "$RUNTIME_TMP" "$RUNTIME_DIR"
-              echo "Downloaded and extracted audio.cpp runtime: $RUNTIME_DIR"
+              echo "speech: fetched audio.cpp $AUDIO_CPP_TAG"
             else
               rm -rf "$RUNTIME_TMP"
               echo "::warning::Failed to download or extract audio.cpp runtime (fail-open)."
@@ -658,9 +367,6 @@ jobs:
           fi
           exit 0
 
-      # Signal the live predecessor that this successor has finished all slow
-      # pre-warming, then wait for it to stop `t3 serve`, save fresh state, and
-      # exit before restoring state here (zero lost messages).
       - name: Prepare handoff-ready marker
         if: steps.handoff_guard.outputs.yield != '1' && steps.handoff_guard.outputs.predecessor_id != ''
         env:
@@ -736,10 +442,6 @@ jobs:
           exit 1
 
 
-      # NOTE: t3 worktrees (~/.t3/worktrees/*/*) are compressed and encrypted
-      # by scripts/t3-worktrees-enc.sh into the t3-worktrees-enc artifact and
-      # t3-worktrees-<run_number> cache (no backup/t3code/* branches on origin).
-      # T3 Code's own storageCleanup handles worktree deletion/lifecycle.
       - name: Restore encrypted T3 state (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -764,18 +466,9 @@ jobs:
         run: |
           if [ -s "$GITHUB_WORKSPACE/work.patch" ]; then
             git apply "$GITHUB_WORKSPACE/work.patch" \
-              || echo "work.patch did not apply cleanly; continuing without it."
-          else
-            echo "No prior work.patch to restore."
+              || echo "::warning::work.patch did not apply cleanly; continuing without it."
           fi
 
-      # Best-effort restore of the t3 snapshots saved by the previous run
-      # (fail-open: missing files just mean fresh defaults). Runs before
-      # `t3 serve` starts, which overwrites server-runtime.json with the new
-      # run's own pid/ports. t3-runtime.json is debug/history for chained
-      # runs — logged when present. NEVER restores plaintext secrets, raw
-      # sqlite (-wal/-shm), or logs — the only sqlite carried over is the
-      # encrypted statev2.sqlite.enc backup (see the restore step below).
       - name: Restore t3 runtime files
         if: steps.handoff_guard.outputs.yield != '1'
         run: |
@@ -820,11 +513,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/server-runtime.json" ~/.t3/userdata/server-runtime.json 2>/dev/null || true
           cp "$GITHUB_WORKSPACE/caches/opencode.json" ~/.t3/caches/opencode.json 2>/dev/null || true
           cat "$GITHUB_WORKSPACE/t3-runtime.json" 2>/dev/null || echo "No prior t3-runtime.json."
-          # Restore ~/.t3/userdata/environment-id from prior t3-runtime.json
-          # before `t3 serve` starts so T3 keeps a stable environment UUID
-          # across runner restarts (instead of minting a new one each run,
-          # which invalidates client-side voice/dictation destination grants
-          # and read-aloud prefs keyed by environmentId). Fail-open.
+          # Keep stable environment-id so client voice/dictation grants stay valid.
           python3 - "$GITHUB_WORKSPACE/t3-runtime.json" "$HOME/.t3/userdata/environment-id" <<'EOF' || true
           import json, os, stat, sys, tempfile, uuid
           runtime_path, dest = sys.argv[1], sys.argv[2]
@@ -858,12 +547,7 @@ jobs:
               pass
             print(f"Failed to restore environment-id ({exc}); continuing (fail-open).")
           EOF
-          echo "t3 runtime files restored (best-effort)."
 
-      # Best-effort restore of the previous run's encrypted (and compressed)
-      # sqlite backup via cache, falling back to the prior-run t3-sqlite-enc
-      # artifact inside scripts/t3-sqlite-enc.sh. Backward-compatible with
-      # legacy uncompressed statev2.sqlite.enc backups. Fail-open throughout.
       - name: Restore encrypted sqlite (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -882,12 +566,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-sqlite-enc.sh" restore
 
-      # Best-effort restore of the previous run's encrypted Antigravity auth
-      # backup via cache (exact key t3-antigravity-<run>-<attempt> misses;
-      # the t3-antigravity- prefix matches the newest prior attempt/run).
-      # Fail-open: a miss or corrupt cache entry falls through to the prior-run
-      # artifact download below. Only antigravity-auth.tar.enc ever enters
-      # cache — never plaintext.
       - name: Restore encrypted antigravity auth (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -897,10 +575,6 @@ jobs:
           restore-keys: |
             t3-antigravity-
 
-      # Decrypt + allowlist-validate antigravity-auth.tar.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to $HOME BEFORE `t3 serve` (cache first,
-      # prior-run antigravity-auth-enc artifact fallback). Atomic per-file
-      # install (0600); fail-open throughout.
       - name: Restore encrypted antigravity auth
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
@@ -910,12 +584,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-antigravity-auth.sh" restore
 
-      # Best-effort restore of the previous run's encrypted Codex (OpenAI)
-      # auth backup via cache (exact key t3-codex-<run>-<attempt> misses; the
-      # t3-codex- prefix matches the newest prior attempt/run). Fail-open: a
-      # miss or corrupt cache entry falls through to the prior-run artifact
-      # download below. Only codex-auth.tar.enc ever enters cache — never
-      # plaintext.
       - name: Restore encrypted codex auth (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -925,10 +593,6 @@ jobs:
           restore-keys: |
             t3-codex-
 
-      # Decrypt + allowlist-validate codex-auth.tar.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to ~/.codex and ~/.t3/userdata BEFORE
-      # `t3 serve` (cache first, prior-run codex-auth-enc artifact fallback).
-      # Atomic per-file install (0600); fail-open throughout.
       - name: Restore encrypted codex auth
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
@@ -938,11 +602,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-codex-auth.sh" restore
 
-      # Best-effort restore of the previous run's encrypted Qoder auth backup
-      # via cache (exact key t3-qoder-<run>-<attempt> misses; the t3-qoder-
-      # prefix matches the newest prior attempt/run). Fail-open: a miss or
-      # corrupt cache entry falls through to the prior-run artifact download
-      # below. Only qoder-auth.tar.enc ever enters cache — never plaintext.
       - name: Restore encrypted qoder auth (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -952,10 +611,6 @@ jobs:
           restore-keys: |
             t3-qoder-
 
-      # Decrypt + allowlist-validate qoder-auth.tar.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to ~/.qoder BEFORE `t3 serve` (cache first,
-      # prior-run qoder-auth-enc artifact fallback). Enforces the complete
-      # machine_id + user* pair and atomic per-file install (0600); fail-open.
       - name: Restore encrypted qoder auth
         if: steps.handoff_guard.outputs.yield != '1'
         continue-on-error: true
@@ -965,9 +620,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-qoder-auth.sh" restore
 
-      # Best-effort restore of encrypted T3 Code issue tracker tokens (e.g.
-      # Linear) and authenticated ACP auth caches. Fail-open: only
-      # t3code-auth.tar.enc ever enters cache — never plaintext.
       - name: Restore encrypted t3code issue tracker and ACP auth (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -986,13 +638,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-t3code-auth.sh" restore
 
-      # Best-effort restore of the previous run's encrypted global OpenCode
-      # config (AGENTS.md / CLAUDE.md / skills / agents / commands) via cache
-      # (exact key t3-global-<this run> misses; the t3-global- prefix matches
-      # the newest prior run). Fail-open: a miss or corrupt entry falls through
-      # to the prior-run artifact download in the decrypt step below. Only
-      # global-opencode.tar.enc ever enters cache — never plaintext, and never
-      # auth.json/node_modules/package*.json.
       - name: Restore encrypted global opencode config (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -1002,12 +647,6 @@ jobs:
           restore-keys: |
             t3-global-
 
-      # Decrypt + allowlist-validate global-opencode.tar.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to ~/.config/opencode BEFORE `t3 serve`.
-      # Path traversal, absolute paths, symlinks, non-files, oversized members,
-      # and any path outside the allowlist (AGENTS.md, CLAUDE.md,
-      # opencode.json(c), skills/, agents/, commands/) abort the whole
-      # candidate with nothing installed. Fail-open throughout.
       - name: Restore encrypted global opencode config
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
@@ -1017,31 +656,16 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-global-opencode.sh" restore
 
-      # Ensure ~/.agents/skills is the single canonical global skills folder
-      # symlinked into OpenCode (~/.config/opencode/skills), Codex
-      # (~/.codex/skills/<name>, preserving .system/), and Antigravity
-      # (~/.gemini/config/skills, ~/.gemini/antigravity-cli/skills, and
-      # per-profile config/skills). Runs after all auth/opencode restores and
-      # before `t3 serve`. Fail-open.
       - name: Link shared ~/.agents/skills across providers
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         run: bash "$GITHUB_WORKSPACE/scripts/t3-shared-skills.sh" link
 
-      # Restore official Colab + Kaggle CLIs from GitHub secrets so agents
-      # on this runner can use free Google/Kaggle GPU compute. Fail-open.
       - name: Setup Colab and Kaggle agent compute (fail-open)
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
         run: bash "$GITHUB_WORKSPACE/scripts/t3-colab-kaggle.sh"
 
-      # Best-effort restore of the previous run's encrypted browser state
-      # (~/.t3/userdata/server-browser/{profiles,reported-profiles.json} +
-      # ~/.agent-browser) via cache (exact key t3-browser-<this run> misses;
-      # the t3-browser- prefix matches the newest prior run). Fail-open: a
-      # miss or corrupt entry falls through to the prior-run artifact download
-      # in the restore step below. Only browser-profiles.tar.enc ever enters
-      # cache — never plaintext profiles or cookies.
       - name: Restore encrypted browser profiles (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -1051,10 +675,6 @@ jobs:
           restore-keys: |
             t3-browser-
 
-      # Decrypt + allowlist-validate browser-profiles.tar.enc (passphrase =
-      # TUNNEL_UPDATE_TOKEN) back to $HOME BEFORE `t3 serve`. Rejects path
-      # traversal, absolute paths, symlinks, non-files, and oversized members;
-      # installs atomically per file (0600). Fail-open throughout.
       - name: Restore encrypted browser profiles
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
@@ -1064,10 +684,6 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-browser-profiles.sh" restore
 
-      # Restore encrypted Tailscale TLS certs + ACME account key before
-      # tailscaled starts so Funnel/Serve reuse the cached 90-day cert instead
-      # of hitting Let's Encrypt's 5-cert/168h exact-hostname rate limit.
-      # Only tailscale-certs.tar.enc ever enters cache — never plaintext keys.
       - name: Restore encrypted Tailscale certs (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -1086,19 +702,13 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-tailscale-certs.sh" restore
 
-      # Recreate every T3 project root that statev2.sqlite still references but
-      # this fresh runner never received: clone extra repos back from origin,
-      # re-apply their saved diffs, and `mkdir -p` local-only roots. Runs after
-      # the sqlite restore and before worktree restore / `t3 serve`.
+      # Must run after sqlite restore and before worktrees restore / `t3 serve`.
       - name: Restore extra project workspaces (recreate missing roots)
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         env:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" restore
 
-      # Restore all live T3 worktrees (~/.t3/worktrees/*/*) from compressed,
-      # encrypted cache/artifact (replaces legacy backup/t3code/* branches).
-      # Runs after extra project workspaces are cloned and before `t3 serve`.
       - name: Restore encrypted T3 worktrees (cache)
         if: steps.handoff_guard.outputs.yield != '1'
         uses: actions/cache/restore@v4
@@ -1124,11 +734,9 @@ jobs:
           nohup t3 serve --host 0.0.0.0 --port 3773 > /tmp/t3.log 2>&1 &
           T3_PID=$!
           echo "$T3_PID" > /tmp/t3.pid
-          echo "Waiting for T3 startup and pairing output (max 180 seconds)..."
+          echo "Waiting for t3 serve (max 180s)..."
           READY=0
-          # The HTTP listener can open before T3 finishes startup and prints
-          # its headless pairing details. Treat the log markers, not curl
-          # alone, as the readiness signal.
+          # HTTP opens before pairing markers are printed; wait for both.
           for i in $(seq 1 90); do
             if grep -q '^Connection string:' /tmp/t3.log &&
                grep -q '^Pairing URL:' /tmp/t3.log &&
@@ -1165,13 +773,11 @@ jobs:
             exit 1
           fi
 
-          # Keep the credential-bearing URL only in the intended artifact/
-          # handoff file; never print the raw T3 log or pairing URL to Actions.
           {
             printf 'Connection string: %s\n' "$CONNECTION_STRING"
             printf 'Pairing URL: %s\n' "$LOCAL_PAIRING"
           } > "$GITHUB_WORKSPACE/t3-url.txt"
-          echo "T3 startup is ready: HTTP listener and pairing details are available (credential masked)."
+          echo "t3 serve ready (pid=$T3_PID)"
 
       - name: Start permanent Tailscale or Cloudflare quick tunnel + publish pairing URL
         if: steps.handoff_guard.outputs.yield != '1'
@@ -1196,9 +802,7 @@ jobs:
           TUNNEL_KIND=""
           TS_MODE="serve"
 
-          # Preferred permanent URL: Tailscale Serve (private tailnet HTTPS) or
-          # Funnel (public HTTPS when TAILSCALE_FUNNEL=true). Fail-open: falls
-          # back to Cloudflare Quick Tunnel below if unset or provisioning fails.
+          # Tailscale Serve/Funnel (preferred); fail-open to Cloudflare Quick Tunnel.
           if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
             TS_HOSTNAME="${TAILSCALE_HOSTNAME:-t3-runner}"
             TS_TAGS="${TAILSCALE_TAGS:-tag:t3-runner}"
@@ -1272,11 +876,7 @@ jobs:
             fi
           fi
 
-          # A successful `tailscale funnel --bg` only confirms local configuration.
-          # Verify the PUBLIC ingress by querying public DNS and pinning curl to each
-          # advertised public IPv4 edge. This bypasses MagicDNS/self-routing.
-          # If Funnel still fails after one re-registration, let the existing
-          # Cloudflare Quick Tunnel fallback take over instead of publishing a dead URL.
+          # Probe public IPv4 edges directly to bypass MagicDNS/self-routing.
           if [ "$TUNNEL_KIND" = "tailscale-funnel" ]; then
             funnel_public_probe() {
               local host="$1"
@@ -1329,10 +929,8 @@ jobs:
             TS_PUBLIC_HOST="${TUNNEL_HOST#https://}"
             TS_PUBLIC_HOST="${TS_PUBLIC_HOST%%/*}"
 
-            # Check whether ACME already returned a 429 rate-limit error (fail
-            # fast instead of waiting/resetting) or wait up to 60s for a fresh
-            # runner's dns-01 cert issuance to finish before probing/resetting.
-            tailscale_acme_rate_limited() {
+          # Bail fast on ACME 429; otherwise wait up to 60s for dns-01 cert issuance.
+          tailscale_acme_rate_limited() {
               command -v journalctl >/dev/null 2>&1 || return 1
               sudo journalctl -u tailscaled --no-pager -n 120 2>/dev/null \
                 | grep -qiE 'acme:error:rateLimited|too many certificates.*already issued'
@@ -1392,10 +990,7 @@ jobs:
             fi
           fi
 
-          # Fallback: Quick Tunnels can be rate-limited (HTTP 429). Do not silently
-          # continue into a save-and-self-chain cycle with no public endpoint.
-          # Retry with increasing delays, and stop each failed cloudflared
-          # process before requesting another tunnel.
+          # Fallback: retry Cloudflare Quick Tunnel with backoff (handles HTTP 429).
           if [ -z "$TUNNEL_HOST" ]; then
             MAX_TUNNEL_ATTEMPTS=4
             CLOUDFLARED_PID=""
@@ -1405,8 +1000,6 @@ jobs:
               CLOUDFLARED_PID=$!
               echo "Requesting Cloudflare Quick Tunnel (attempt $attempt/$MAX_TUNNEL_ATTEMPTS)..."
 
-              # Wait up to 90 seconds, but detect an early exit (for example,
-              # Cloudflare's immediate 429 response) instead of sleeping blindly.
               for i in $(seq 1 45); do
                 TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
                 if [ -n "$TUNNEL_HOST" ]; then break; fi
@@ -1455,17 +1048,13 @@ jobs:
             sed -E 's/(#token=)[^[:space:]]+/\1[REDACTED]/g; s/^Token: .*/Token: [REDACTED]/' /tmp/t3.log | tail -n 40 || true
             exit 0
           fi
-          # Mask the serve-log credential immediately, before any later log output.
+          # Mask immediately before minting or logging anything else.
           echo "::add-mask::$LOCAL_PAIRING"
           LOCAL_TOKEN="$(printf '%s' "$LOCAL_PAIRING" | sed -n 's/.*#token=//p')"
           if [ -n "$LOCAL_TOKEN" ]; then
             echo "::add-mask::$LOCAL_TOKEN"
           fi
-          # Dual-device single-mint policy: mint two separate one-time pairing
-          # credentials once per run (laptop -> slot `t3`, phone -> slot
-          # `t3-phone`). Prefer `t3 auth pairing create --ttl 5h --base-url
-          # --json`; fall back to `t3 pair --ttl 5h`, plain `t3 pair`, and the
-          # serve-log URL (for laptop). Phone mint is fail-open.
+          # Dual-device single mint: laptop -> `t3`, phone -> `t3-phone` (fail-open).
           mint_pair_url() {
             local dev_label="$1"
             local out_json="" url="" cred="" local_url=""
@@ -1515,34 +1104,18 @@ jobs:
             if [ -n "$PHONE_PAIRING" ]; then
               echo "PUBLIC_PAIRING_PHONE=$PHONE_PAIRING"
             fi
-          } | tee -a "$GITHUB_WORKSPACE/t3-url.txt"
+          } >> "$GITHUB_WORKSPACE/t3-url.txt"
           echo "host=$TUNNEL_HOST" >> "$GITHUB_OUTPUT"
           echo "kind=$TUNNEL_KIND" >> "$GITHUB_OUTPUT"
           echo "pairing=$PAIRING_PUBLIC" >> "$GITHUB_OUTPUT"
-          echo "=================================================="
-          echo "Pair this session (auto-picks laptop vs phone by device):"
-          echo "  https://tubelens-neon.vercel.app/dev/t3"
-          echo "  Laptop: https://tubelens-neon.vercel.app/dev/t3?device=laptop"
-          echo "  Phone:  https://tubelens-neon.vercel.app/dev/t3?device=phone"
-          echo "  Space:  https://tubelens-neon.vercel.app/dev/t3?device=space"
-          echo "Direct laptop pairing URL (carries token in #fragment):"
-          echo "  $PAIRING_PUBLIC"
-          if [ -n "$PHONE_PAIRING" ]; then
-            echo "Direct phone pairing URL (carries token in #fragment):"
-            echo "  $PHONE_PAIRING"
-          fi
-          echo "Bare tunnel root (manual token entry — avoid):"
-          echo "  $TUNNEL_HOST"
-          echo "=================================================="
-          echo "Detailed listener/Tailscale/DNS/TLS diagnostics run in the next step."
-          if ! command -v vercel >/dev/null 2>&1 || [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
-            echo "Vercel CLI or secrets not set; skipping optional vercel diagnostic (PAT/Blob flow unchanged)."
-          else
+          echo "tunnel_kind=$TUNNEL_KIND tunnel_host=$TUNNEL_HOST phone_minted=$([ -n "$PHONE_PAIRING" ] && echo 1 || echo 0)"
+          echo "pair_redirect=https://tubelens-neon.vercel.app/dev/t3"
+          if command -v vercel >/dev/null 2>&1 && [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
             vercel inspect https://tubelens-neon.vercel.app --token "$VERCEL_TOKEN" 2>&1 | head -n 20 \
-              || echo "vercel inspect failed; continuing to Blob POST (fail-open)."
+              || echo "::warning::vercel inspect failed (fail-open)."
           fi
           if [ -z "$TUNNEL_UPDATE_TOKEN" ]; then
-            echo "TUNNEL_UPDATE_TOKEN secret not set; skipping API publish (pairing URL is not uploaded as an artifact)."
+            echo "::warning::TUNNEL_UPDATE_TOKEN unset; skipping slot publish."
             rm -f "$GITHUB_WORKSPACE/t3-url.txt"
             exit 0
           fi
@@ -1565,21 +1138,16 @@ jobs:
             esac
           }
           if publish_slot "t3" "$PAIRING_PUBLIC"; then
-            echo "Published laptop pairing URL to the t3 slot of the production API"
             date -u +"%Y-%m-%dT%H:%M:%SZ" > "$GITHUB_WORKSPACE/last-remint.txt"
           else
-            echo "Laptop publish failed; tunnel stays up (pairing URL is not uploaded as an artifact)."
+            echo "::warning::Laptop slot publish failed; tunnel stays up."
           fi
           if [ -n "$PHONE_PAIRING" ]; then
-            if publish_slot "t3-phone" "$PHONE_PAIRING"; then
-              echo "Published phone pairing URL to the t3-phone slot of the production API"
-            else
-              echo "::warning::Phone pairing publish failed (fail-open; pairing URL is not uploaded as an artifact)."
-            fi
+            publish_slot "t3-phone" "$PHONE_PAIRING" \
+              || echo "::warning::Phone slot publish failed (fail-open)."
           fi
           rm -f "$GITHUB_WORKSPACE/t3-url.txt"
 
-      # Diagnostics stay separate from provisioning and never log pairing credentials.
       - name: Diagnose T3 listener and tunnel path
         if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
         env:
@@ -1587,15 +1155,11 @@ jobs:
           TUNNEL_KIND: ${{ steps.tunnel.outputs.kind }}
         shell: bash
         run: |
-          # Capture evidence without taking down an otherwise healthy session.
           set +e
           HOST="${TUNNEL_HOST#https://}"
           HOST="${HOST%%/*}"
 
-          echo "========== T3 NETWORK DIAGNOSTICS =========="
-          echo "tunnel_kind=${TUNNEL_KIND:-unknown}"
-          echo "tunnel_host=$HOST"
-          echo "runner_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          echo "tunnel_kind=${TUNNEL_KIND:-unknown} tunnel_host=$HOST runner_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
           echo
           echo "--- 1. Local T3 listener ---"
@@ -1677,17 +1241,13 @@ jobs:
             echo "tailscale CLI is not installed; tunnel_kind=$TUNNEL_KIND"
           fi
 
-          echo
-          echo "========== END T3 NETWORK DIAGNOSTICS =========="
-          echo "::notice::The HTTPS probe originates from this same runner. A failure can be a self-routing/hairpin issue; it is not proof that the public endpoint is unreachable. Verify independently from another device/network."
+          echo "::notice::HTTPS probe runs from the same runner; failure may be hairpinning, not an unreachable endpoint."
           exit 0
 
       - name: Remove local t3 pairing file
         if: always()
         run: rm -f "$GITHUB_WORKSPACE/t3-url.txt"
 
-      # Optional Chrome Extension CDP relay (Utkarshchaudhary009/my-browser).
-      # Pinned commit SHA; zero impact when BROWSER_RELAY_TOKEN is unset (fail-open).
       - name: Start my-browser relay (optional)
         if: steps.handoff_guard.outputs.yield != '1' && steps.tunnel.outputs.host != ''
         env:
@@ -1697,7 +1257,6 @@ jobs:
         run: |
           set -uo pipefail
           if [ -z "${BROWSER_RELAY_TOKEN:-}" ]; then
-            echo "BROWSER_RELAY_TOKEN is not set; skipping my-browser relay (fail-open)."
             exit 0
           fi
           echo "::add-mask::$BROWSER_RELAY_TOKEN"
@@ -1733,12 +1292,6 @@ jobs:
           fi
           export GH_TOKEN
 
-          # Single-mint policy: pairing URL was published once above.
-          # Stay alive up to 5 hours (18000s). At 4h54m (17640s), dispatch a
-          # successor to pre-warm in parallel while we keep serving. Whenever
-          # a newer run uploads t3-handoff-ready-$ME (either auto pre-warm or
-          # manual dispatch), exit Keep alive immediately so we stop `t3 serve`,
-          # save fresh state, and hand off with zero lost messages.
           MAX_SECONDS=18000
           PREWARM_AT=17640
           START_TS="$(date +%s)"
@@ -1783,53 +1336,49 @@ jobs:
           NEXT_DISPATCH_RETRY=0
           SUCCESSOR_SEEN=0
           DEAD_COUNT=0
-          echo "T3 session live; keepalive up to 5h (pre-warm handoff at 4h54m)."
+          echo "keepalive: start max=${MAX_SECONDS}s prewarm=${PREWARM_AT}s"
           while true; do
             sleep 15
             NOW="$(date +%s)"
             ELAPSED=$((NOW - START_TS))
 
             if [ "$ELAPSED" -ge "$MAX_SECONDS" ]; then
-              echo "Keep-alive window reached (${ELAPSED}s); proceeding to clean shutdown & save."
+              echo "keepalive: max window reached (${ELAPSED}s)"
               break
             fi
 
-            # Periodically check for a newer active run (auto or manual trigger).
             if [ -n "$GH_TOKEN" ] && [ "$ELAPSED" -ge "$NEXT_RUN_CHECK" ]; then
               NEXT_RUN_CHECK=$((ELAPSED + 60))
               NEWER="$(gh run list --workflow remote-t3.yml --limit 20 --json databaseId,status --jq '[.[] | select((.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested") and .databaseId > '"${ME}"')] | length' 2>/dev/null || echo 0)"
               if [ "${NEWER:-0}" -gt 0 ] 2>/dev/null; then
                 if [ "$SUCCESSOR_SEEN" = 0 ]; then
-                  echo "Detected active successor run; watching for t3-handoff-ready-$ME."
+                  echo "keepalive: successor detected; watching t3-handoff-ready-$ME"
                 fi
                 SUCCESSOR_SEEN=1
               fi
             fi
 
-            # At 4h54m (6 min before expiry), pre-warm the next runner if none is already active.
             if [ -n "$PAT_TOKEN" ] && [ "$DISPATCHED_SUCCESSOR" = 0 ] && [ "$SUCCESSOR_SEEN" = 0 ] && [ "$ELAPSED" -ge "$PREWARM_AT" ] && [ "$ELAPSED" -ge "$NEXT_DISPATCH_RETRY" ]; then
               if GH_TOKEN="$PAT_TOKEN" gh workflow run remote-t3.yml --repo "$GITHUB_REPOSITORY" --ref main; then
-                echo "Dispatched successor runner at ${ELAPSED}s to pre-warm while staying live."
+                echo "keepalive: dispatched successor at ${ELAPSED}s"
                 DISPATCHED_SUCCESSOR=1
                 SUCCESSOR_SEEN=1
                 NEXT_HANDOFF_CHECK=0
               else
                 NEXT_DISPATCH_RETRY=$((ELAPSED + 60))
-                echo "::warning::Pre-warm dispatch failed; retrying in 60s (and via end-of-run self-chain)."
+                echo "::warning::Pre-warm dispatch failed; retrying in 60s."
               fi
             fi
 
-            # Once a successor exists, poll its handoff-ready signal every 15s.
             if [ -n "$GH_TOKEN" ] && [ "$SUCCESSOR_SEEN" = 1 ] && [ "$ELAPSED" -ge "$NEXT_HANDOFF_CHECK" ]; then
               NEXT_HANDOFF_CHECK=$((ELAPSED + 15))
               READY_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=t3-handoff-ready-${ME}&per_page=1" --jq '.total_count // 0' 2>/dev/null || echo 0)"
               if [ "${READY_COUNT:-0}" -gt 0 ] 2>/dev/null; then
-                echo "Successor signalled t3-handoff-ready-$ME at ${ELAPSED}s; shutting down cleanly for zero-lost-messages handoff."
+                echo "keepalive: t3-handoff-ready-$ME received at ${ELAPSED}s; shutting down"
                 break
               fi
             fi
 
-            # Liveness probe every 4 min (3 consecutive total misses ends early).
             if [ "$ELAPSED" -ge "$NEXT_HEALTH" ]; then
               NEXT_HEALTH=$((ELAPSED + 240))
               T3_ALIVE=0
@@ -1839,24 +1388,21 @@ jobs:
               case "$TUN_CODE" in
                 2??|3??|4??) TUN_ALIVE=1 ;;
               esac
-              echo "[${ELAPSED}s/${MAX_SECONDS}s] keepalive: t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE successor_seen=$SUCCESSOR_SEEN"
+              echo "[${ELAPSED}s/${MAX_SECONDS}s] t3_serve=$T3_ALIVE tunnel=$TUN_ALIVE code=${TUN_CODE:-000} successor=$SUCCESSOR_SEEN"
               if [ "$T3_ALIVE" = 1 ] || [ "$TUN_ALIVE" = 1 ]; then
                 DEAD_COUNT=0
               else
                 DEAD_COUNT=$((DEAD_COUNT + 1))
-                echo "keepalive: both endpoints down ($DEAD_COUNT/3)."
+                echo "keepalive: both endpoints down ($DEAD_COUNT/3)"
                 if [ "$DEAD_COUNT" -ge 3 ]; then
-                  echo "Session looks dead (~12 min with nothing reachable); ending keepalive early (save still runs)."
+                  echo "::warning::Both endpoints down for ~12m; ending keepalive early."
                   break
                 fi
               fi
             fi
           done
-          echo "Keep-alive window done; proceeding to clean shutdown & save."
 
-      # Stop `t3 serve` gracefully before snapshotting so no new writes/chats
-      # can land after the final backup (zero-lost-messages handoff) and SQLite
-      # flushes its WAL cleanly. Fail-open.
+      # Stop `t3 serve` before snapshot so SQLite flushes WAL and no writes land mid-handoff.
       - name: Stop t3 serve cleanly before snapshot
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: |
@@ -1899,18 +1445,9 @@ jobs:
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: |
           git add -N . || true
-          # Exclude this workflow's own machine files from the patch: they
-          # are carried separately via the cache/artifact paths below, and
-          # including them would make `git apply` fail on the next chained
-          # run (restored files already exist). Real work still diffs fully.
+          # Exclude workflow-managed files so `git apply` succeeds on next restore.
           git diff -- . ':!work.patch' ':!state.json' ':!last-remint.txt' ':!t3-url.txt' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!statev2.sqlite.*.enc' ':!.sqlite-restore' ':!.worktrees-restore' ':!t3-worktrees.tar.*.enc' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!tailscale-certs.tar.enc' ':!.tailscale-certs-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
-          # Snapshot t3 runtime files for the next chained run (best-effort,
-          # fail-open). NEVER copy userdata/secrets/*, plaintext *sqlite*
-          # (-wal/-shm), or userdata/logs/ — the only sqlite copies that leave
-          # the runner are the encrypted *.sqlite.enc files (separate step).
-          # below are scrubbed of sensitive keys (token/auth/secret/password
-          # and friends) before they reach the cache/artifact (see python).
           ENVIRONMENT_ID="$(cat ~/.t3/userdata/environment-id 2>/dev/null || true)"
           if [ -z "$ENVIRONMENT_ID" ] && [ -s "$GITHUB_WORKSPACE/t3-runtime.json" ]; then
             ENVIRONMENT_ID="$(python3 -c 'import json,sys,uuid; d=json.load(open(sys.argv[1])); print(str(uuid.UUID(str(d.get("environment_id","")).strip())))' "$GITHUB_WORKSPACE/t3-runtime.json" 2>/dev/null || true)"
@@ -1926,11 +1463,7 @@ jobs:
           fi
           GITHUB_RUN_NUMBER="${{ github.run_number }}" TUNNEL_HOST="$TUNNEL_HOST" PAIRING_PUBLIC="$PAIRING_PUBLIC" ENVIRONMENT_ID="$ENVIRONMENT_ID" python3 - <<'EOF'
           import json, os, re
-          # Drop any key whose name looks credential-ish (settings.json holds
-          # provider config + serverPassword; caches/opencode.json holds an
-          # `auth` subtree). Keys are removed (not placeholdered) so a
-          # redacted password can never be mistaken for a real one on
-          # restore. Non-JSON copies are deleted rather than persisted blind.
+          # Delete credential-ish keys (not placeholder) so redacted values never look real on restore.
           SENSITIVE_RE = re.compile(
             r"token|apikey|api_key|secret|password|auth|bearer|session|"
             r"cookie|credential|privatekey|private_key",
@@ -1974,9 +1507,6 @@ jobs:
           tunnel_host = os.environ.get("TUNNEL_HOST", "")
           environment_id = os.environ.get("ENVIRONMENT_ID", "").strip()
           full_pairing = os.environ.get("PAIRING_PUBLIC", "")
-          # The pairing #token= is a short-lived credential: the live POST
-          # above carries the full URL, but the 7d cache/artifact keeps only
-          # this masked form (key name unchanged for compat).
           masked_pairing = re.sub(
             r"(#token=)[^&\s]+", r"\1***REDACTED***", full_pairing
           )
@@ -1984,7 +1514,6 @@ jobs:
             "run_number": int(os.environ.get("GITHUB_RUN_NUMBER", "0")),
             "tunnel_url": tunnel_host,
             "pairing_url": masked_pairing,
-            # Compat: set once at publish time under the single-mint policy.
             "last_remint_at": minted_at,
             "minted_at": minted_at,
             "tunnel_host": tunnel_host,
@@ -1992,9 +1521,6 @@ jobs:
           }
           with open("state.json", "w") as f:
             json.dump(state, f, indent=2)
-          print(open("state.json").read())
-          # Debug/history for chained runs: safe scalar fields only (never
-          # the full server-runtime blob, never the pairing token).
           with open("t3-runtime.json", "w") as f:
             json.dump(
               {
@@ -2005,23 +1531,13 @@ jobs:
               f,
               indent=2,
             )
-          print(open("t3-runtime.json").read())
+          print(f"state: run={state['run_number']} env={environment_id} host={tunnel_host}")
           EOF
 
-      # Snapshot the diffs of T3 projects that live outside the main checkout
-      # (user repos under /home/runner/work/<repo>) so the restore step can
-      # recreate them instead of losing uncommitted work. Writes a manifest
-      # (name, origin URL, branch) plus one secret-excluded patch per repo into
-      # $GITHUB_WORKSPACE/.t3-projects, carried by the cache/artifact below.
-      # Fail-open: never fails the job.
       - name: Save extra project workspaces
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         run: bash "$GITHUB_WORKSPACE/scripts/t3-project-workspaces.sh" backup
 
-      # Compress + encrypt all live T3 worktrees (~/.t3/worktrees/*/*) into
-      # t3-worktrees-enc artifact + t3-worktrees-<run_number> cache instead of
-      # pushing backup/t3code/* branches to origin. Never deletes worktrees
-      # (T3 Code's storageCleanup manages their lifecycle). Fail-open.
       - name: Save encrypted T3 worktrees
         id: worktrees_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2070,9 +1586,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Snapshot, compress (zstd -3, fallback gzip -3), and encrypt
-      # statev2.sqlite via scripts/t3-sqlite-enc.sh. Only encrypted blobs
-      # leave the runner. Fail-open throughout.
       - name: Save encrypted sqlite (statev2)
         id: sqlite_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2097,11 +1610,6 @@ jobs:
           path: ${{ github.workspace }}/.sqlite-restore
           key: t3-sqlite-${{ github.run_number }}
 
-      # Snapshot Antigravity (Google provider) OAuth tokens + ACP/CLI auth
-      # state into antigravity-auth.tar.enc encrypted with TUNNEL_UPDATE_TOKEN
-      # via scripts/t3-antigravity-auth.sh (replaces the old inline block).
-      # Only the encrypted archive leaves the runner; fail-open throughout and
-      # never overwrites a prior backup with empty/invalid/missing tokens.
       - name: Save encrypted antigravity auth
         id: antigravity_auth_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2126,12 +1634,6 @@ jobs:
           path: ${{ github.workspace }}/.antigravity-restore/antigravity-auth.tar.enc
           key: t3-antigravity-${{ github.run_number }}-${{ github.run_attempt }}
 
-      # Snapshot Codex (OpenAI provider) auth — direct ~/.codex/auth.json,
-      # managed shadow auth.json, and T3 ServerSecretStore provider-auth-*.bin
-      # — into codex-auth.tar.enc encrypted with TUNNEL_UPDATE_TOKEN via
-      # scripts/t3-codex-auth.sh. Only the encrypted archive leaves the runner;
-      # fail-open throughout and never overwrites a prior backup on
-      # empty/invalid/missing auth files.
       - name: Save encrypted codex auth
         id: codex_auth_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2156,12 +1658,6 @@ jobs:
           path: ${{ github.workspace }}/.codex-restore/codex-auth.tar.enc
           key: t3-codex-${{ github.run_number }}-${{ github.run_attempt }}
 
-      # Snapshot Qoder auth (~/.qoder/.auth/{machine_id,user*}, settings.json,
-      # state.json, mcp-oauth-tokens.json) into qoder-auth.tar.enc encrypted
-      # with TUNNEL_UPDATE_TOKEN via scripts/t3-qoder-auth.sh. Requires both
-      # machine_id and user* so the WASM credential store decrypts cleanly on
-      # fresh runners. Fail-open; never overwrites a prior backup on
-      # missing/incomplete/invalid auth files.
       - name: Save encrypted qoder auth
         id: qoder_auth_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2186,10 +1682,6 @@ jobs:
           path: ${{ github.workspace }}/.qoder-restore/qoder-auth.tar.enc
           key: t3-qoder-${{ github.run_number }}-${{ github.run_attempt }}
 
-      # Snapshot T3 Code issue tracker tokens (e.g. Linear) and authenticated
-      # ACP auth caches into t3code-auth.tar.enc encrypted with
-      # TUNNEL_UPDATE_TOKEN via scripts/t3-t3code-auth.sh. Fail-open; never
-      # overwrites a prior backup when nothing valid is present.
       - name: Save encrypted t3code issue tracker and ACP auth
         id: t3code_auth_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2214,15 +1706,7 @@ jobs:
           path: ${{ github.workspace }}/.t3code-restore/t3code-auth.tar.enc
           key: t3-t3code-${{ github.run_number }}-${{ github.run_attempt }}
 
-      # Snapshot the GLOBAL OpenCode config (~/.config/opencode AGENTS.md,
-      # CLAUDE.md, skills/, agents/, commands/, opencode.json(c)) so user edits
-      # made through T3 survive the self-chain. Only encrypted
-      # global-opencode.tar.enc leaves the runner — never plaintext, and never
-      # auth.json / node_modules / package*.json (see the script header).
-      # Fail-open: missing token/files just skips the backup.
-      # Consolidate any skills created inside provider dirs back into
-      # ~/.agents/skills before global-opencode.tar.enc archives them via
-      # `find -H` through ~/.config/opencode/skills. Fail-open.
+      # Consolidate provider-local skills into ~/.agents/skills before archiving via `find -H`.
       - name: Consolidate shared ~/.agents/skills before backup
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
@@ -2245,9 +1729,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-      # Cache copy so a >1d chain gap still finds a backup via the t3-global-
-      # restore-key prefix (the artifact above is only 1d). Same path the
-      # restore step reads (.global-opencode-restore/global-opencode.tar.enc).
       - name: Save encrypted global opencode config to cache
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.global_opencode_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
@@ -2255,12 +1736,6 @@ jobs:
           path: ${{ github.workspace }}/.global-opencode-restore/global-opencode.tar.enc
           key: t3-global-${{ github.run_number }}
 
-      # Snapshot T3's headless Chrome profiles (cookies, saved logins, history,
-      # metadata) + agent-browser saved state into browser-profiles.tar.enc
-      # encrypted with TUNNEL_UPDATE_TOKEN. Excludes caches/locks/logs and
-      # snapshots SQLite DBs via `.backup`; only the encrypted archive leaves
-      # the runner. Fail-open; a run with no browser data keeps the prior
-      # backup instead of overwriting it.
       - name: Save encrypted browser profiles
         id: browser_profiles_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2278,9 +1753,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-      # Cache copy so a >1d chain gap still finds a backup via the t3-browser-
-      # restore-key prefix (the artifact above is only 1d). Same path the
-      # restore step reads (.browser-profiles-restore/browser-profiles.tar.enc).
       - name: Save encrypted browser profiles to cache
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.browser_profiles_enc.outputs.cache_have == '1'
         uses: actions/cache/save@v4
@@ -2288,9 +1760,6 @@ jobs:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
           key: t3-browser-${{ github.run_number }}
 
-      # Persist validated, non-expired Tailscale TLS certs + ACME account key
-      # encrypted with TUNNEL_UPDATE_TOKEN so ephemeral runners reuse their
-      # 90-day cert. Skips (preserving prior backups) when no valid pair exists.
       - name: Save encrypted Tailscale certs
         id: tailscale_certs_enc
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
@@ -2314,11 +1783,8 @@ jobs:
         with:
           path: ${{ github.workspace }}/.tailscale-certs-restore/tailscale-certs.tar.enc
           key: t3-tailscale-certs-${{ github.run_number }}
-      # Keep Actions storage bounded by pruning superseded backup generations
-      # (never by age: the newest 2 copies per stream+branch survive even if
-      # months old). Allowed during normal 1-successor handoff (OTHER_LIVE<=1)
-      # because KEEP_GENERATIONS=2 always preserves both the previous and just-
-      # saved generations while the successor restores. Fail-open.
+
+      # Safe when OTHER_LIVE <= 1 because KEEP_GENERATIONS=2 preserves prior + just-saved.
       - name: Prune superseded T3 caches and artifacts
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
         continue-on-error: true
@@ -2332,14 +1798,11 @@ jobs:
             OTHER_LIVE="$(gh run list --workflow remote-t3.yml --limit 20 --json databaseId,status --jq '[.[] | select((.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested") and .databaseId != '"${ME}"')] | length' 2>/dev/null || echo 0)"
           fi
           if [ "${OTHER_LIVE:-0}" -gt 1 ] 2>/dev/null; then
-            echo "Multiple other remote-t3 runs are active ($OTHER_LIVE); skipping prune to avoid racing restore."
+            echo "prune: skipped (OTHER_LIVE=$OTHER_LIVE)"
             exit 0
           fi
           bash "$GITHUB_WORKSPACE/scripts/t3-storage-prune.sh"
 
-      # Fallback self-chain: only dispatch a new run when no successor is
-      # already live/queued (normally the pre-warm at 4h54m already started one).
-      # PAT is required: events created with GITHUB_TOKEN do not trigger workflows.
       - name: Self-chain next run
         if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.handoff_guard.outcome == 'success' && steps.tunnel.outcome == 'success' && steps.tunnel.outputs.host != ''
         continue-on-error: true
