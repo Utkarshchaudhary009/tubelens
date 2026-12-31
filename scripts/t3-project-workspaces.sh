@@ -4,7 +4,7 @@
 # "Workspace folder missing" and uncommitted work in those roots survives.
 #
 # remote-t3 only recreates the tubelens checkout ($GITHUB_WORKSPACE) and the
-# ~/.t3/worktrees/tubelens/t3code-* worktrees. Projects added by the user as
+# ~/.t3/worktrees/*/* worktrees. Projects added by the user as
 # separate repos under the runner's work root (e.g. /home/runner/work/<repo>)
 # and local-only roots (~/.t3/scratch, ~/.t3/projects/<name>) are not
 # recreated, yet statev2.sqlite still lists them.
@@ -13,7 +13,7 @@
 #   scripts/t3-project-workspaces.sh backup
 #     Snapshot each extra project repo's origin URL + a secret-excluded diff
 #     of its uncommitted work into $GITHUB_WORKSPACE/.t3-projects (carried by
-#     the t3-work cache and t3-state artifact).
+#     the t3-state-enc cache and artifact).
 #   scripts/t3-project-workspaces.sh restore
 #     Clone a missing project root back from its recorded origin, re-apply its
 #     saved diff, and `mkdir -p` any other local-only root listed in

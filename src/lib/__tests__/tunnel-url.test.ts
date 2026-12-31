@@ -244,14 +244,12 @@ describe("tunnelUrlBodySchema", () => {
     }
   });
 
-  test("accepts Tailscale ts.net URLs only for T3 slots", () => {
+  test("rejects Tailscale ts.net URLs on all slots", () => {
     const tsUrl = "https://t3-runner.tail12345.ts.net";
-    for (const slot of ["t3", "t3-phone", "t3-space"] as const) {
-      expect(
-        tunnelUrlBodySchema.safeParse({ name: slot, url: tsUrl }).success,
-      ).toBe(true);
-    }
     for (const slot of [
+      "t3",
+      "t3-phone",
+      "t3-space",
       "transcript",
       "decision",
       "afterlife",
@@ -407,34 +405,6 @@ describe("handleTunnelWrite", () => {
     expect(savedSlot).toBe("t3");
   });
 
-  test("accepts ts.net on t3 slot and rejects it on non-T3 slots", async () => {
-    const tsUrl = "https://t3-runner.tail12345.ts.net/pair#token=ABC234";
-    const okRes = await handleTunnelWrite(
-      writeReq({ name: "t3", url: tsUrl }, "Bearer secret-token"),
-      deps(),
-    );
-    expect(okRes.status).toBe(200);
-    const badRes = await handleTunnelWrite(
-      writeReq({ name: "transcript", url: tsUrl }, "Bearer secret-token"),
-      deps(),
-    );
-    expect(badRes.status).toBe(400);
-    const body = (await badRes.json()) as { error: { code: string } };
-    expect(body.error.code).toBe("invalid_tunnel_url");
-    const badQueryRes = await handleTunnelWrite(
-      writeReq(
-        { url: tsUrl },
-        "Bearer secret-token",
-        undefined,
-        "?name=transcript",
-      ),
-      deps(),
-    );
-    expect(badQueryRes.status).toBe(400);
-    const qBody = (await badQueryRes.json()) as { error: { code: string } };
-    expect(qBody.error.code).toBe("invalid_tunnel_url");
-  });
-
   test("calls onSaved after a successful write", async () => {
     const savedSlots: string[] = [];
     const d = deps({
@@ -581,34 +551,32 @@ describe("parseStoredTunnel", () => {
     expect(parseStoredTunnel({})).toBeNull();
   });
 
-  test("accepts stored Tailscale ts.net records only for T3 slots", () => {
+  test("rejects stored Tailscale ts.net records on all slots", () => {
     const rec = {
       url: "https://t3-runner.tail12345.ts.net/pair#token=ABC234",
       runId: "99",
       updatedAt: "2026-09-14T00:00:00Z",
     };
-    expect(parseStoredTunnel(rec, "t3")).toEqual(rec);
-    expect(parseStoredTunnel(rec, "t3-phone")).toEqual(rec);
-    expect(parseStoredTunnel(rec, "t3-space")).toEqual(rec);
+    expect(parseStoredTunnel(rec, "t3")).toBeNull();
+    expect(parseStoredTunnel(rec, "t3-phone")).toBeNull();
+    expect(parseStoredTunnel(rec, "t3-space")).toBeNull();
     expect(parseStoredTunnel(rec, "transcript")).toBeNull();
     expect(parseStoredTunnel(rec)).toBeNull();
   });
 });
 
 describe("isT3PairingUrl", () => {
-  test("accepts full quick-tunnel and Tailscale /pair#token= URLs", () => {
+  test("accepts full quick-tunnel /pair#token= URLs and rejects Tailscale", () => {
     expect(
       isT3PairingUrl(
         "https://bright-fox-123.trycloudflare.com/pair#token=ABC234",
       ),
     ).toBe(true);
-    expect(
-      isT3PairingUrl("https://t3-runner.tail12345.ts.net/pair#token=ABC234"),
-    ).toBe(true);
     for (const bad of [
       "https://bright-fox-123.trycloudflare.com", // bare tunnel root: manual token entry, not auto-pair
       "https://bright-fox-123.trycloudflare.com/pair", // missing fragment
       "https://bright-fox-123.trycloudflare.com/pair#token=", // empty token
+      "https://t3-runner.tail12345.ts.net/pair#token=ABC234", // Tailscale removed
       "https://t3-runner.tail12345.ts.net", // bare Tailscale root: manual token entry
       "https://t3.ts.net/pair#token=ABC234", // single-label ts.net
       "https://-bad.tail12345.ts.net/pair#token=ABC234", // leading hyphen
