@@ -779,6 +779,16 @@ jobs:
           } > "$GITHUB_WORKSPACE/t3-url.txt"
           echo "t3 serve ready (pid=$T3_PID)"
 
+      # Fail-open status check: keeps existing t3 pair tunnel active alongside T3 Connect.
+      - name: Check T3 Connect status (fail-open)
+        if: steps.handoff_guard.outputs.yield != '1'
+        continue-on-error: true
+        run: |
+          if command -v t3 >/dev/null 2>&1; then
+            timeout 30 t3 connect status || echo "::warning::t3 connect status failed (fail-open)."
+          fi
+          exit 0
+
       - name: Start permanent Tailscale or Cloudflare quick tunnel + publish pairing URL
         if: steps.handoff_guard.outputs.yield != '1'
         id: tunnel

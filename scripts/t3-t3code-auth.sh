@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# t3-t3code-auth.sh — carry encrypted T3 Code issue tracker tokens and
-# authenticated ACP auth-state caches across ephemeral remote-t3 restarts.
+# t3-t3code-auth.sh — carry encrypted T3 Code issue tracker tokens,
+# authenticated ACP auth-state caches, and T3 Connect identity/link secrets
+# across ephemeral remote-t3 restarts.
 #
 # Archives ONLY:
 #   - ~/.t3/userdata/secrets/issue-tracker-<id>-token.bin
 #       (e.g. Linear token: issue-tracker-bGluZWFy-token.bin)
+#   - ~/.t3/userdata/secrets/cloud-*.bin (exact allowlist: CLI OAuth/desired
+#       link, keypair, relay/endpoint config, mint key, publish flags; never
+#       cloud-mint-nonce-* / cloud-health-nonce-* / *-jti-* replay markers)
+#   - ~/.t3/userdata/secrets/server-signing-key.bin
 #   - ~/.t3/caches/acp-auth-<64hex>.json
 #       (ONLY entries with {"binding": "<non-empty>", "authenticated": true})
 #
 # Intentionally excluded: all other files under ~/.t3/userdata/secrets/
-# (signing keys, cloud-link keypair, salt, uptime, temp files/) and
-# unauthenticated acp-auth-*.json entries.
+# (salt, uptime, replay markers, temp files/) and unauthenticated
+# acp-auth-*.json entries.
 #
 # Uses the same helper-script pattern and TUNNEL_UPDATE_TOKEN openssl
 # passphrase as t3-antigravity-auth.sh, t3-codex-auth.sh, and t3-qoder-auth.sh.
@@ -97,6 +102,28 @@ home_real = os.path.realpath(home)
 
 tracker_re = re.compile(r"^\.t3/userdata/secrets/issue-tracker-[A-Za-z0-9_-]+-token\.bin$")
 acp_re = re.compile(r"^\.t3/caches/acp-auth-[0-9a-f]{64}\.json$")
+connect_secret_files = {
+    ".t3/userdata/secrets/cloud-cli-desired-link.bin",
+    ".t3/userdata/secrets/cloud-cli-link-requested.bin",
+    ".t3/userdata/secrets/cloud-cli-oauth-token.bin",
+    ".t3/userdata/secrets/cloud-link-ed25519-key-pair.bin",
+    ".t3/userdata/secrets/cloud-link-ed25519-private-key.bin",
+    ".t3/userdata/secrets/cloud-link-ed25519-public-key.bin",
+    ".t3/userdata/secrets/cloud-linked-user-id.bin",
+    ".t3/userdata/secrets/cloud-relay-url.bin",
+    ".t3/userdata/secrets/cloud-relay-issuer.bin",
+    ".t3/userdata/secrets/cloud-relay-environment-credential.bin",
+    ".t3/userdata/secrets/cloud-endpoint-runtime-config.bin",
+    ".t3/userdata/secrets/cloud-endpoint-confirmed-origin.bin",
+    ".t3/userdata/secrets/cloud-mint-ed25519-public-key.bin",
+    ".t3/userdata/secrets/cloud-mint-key-manifest.bin",
+    ".t3/userdata/secrets/cloud-publish-agent-activity.bin",
+    ".t3/userdata/secrets/cloud-agent-activity-pending-removals.bin",
+    ".t3/userdata/secrets/cloud-hold-webhooks-while-offline.bin",
+    ".t3/userdata/secrets/cloud-link-revoked.bin",
+    ".t3/userdata/secrets/cloud-host-request.bin",
+    ".t3/userdata/secrets/server-signing-key.bin",
+}
 
 def valid_acp_auth(raw):
     try:
@@ -121,20 +148,20 @@ secrets_dir = os.path.join(home, ".t3", "userdata", "secrets")
 if os.path.isdir(secrets_dir) and not os.path.islink(secrets_dir):
     for name in sorted(os.listdir(secrets_dir)):
         rel = f".t3/userdata/secrets/{name}"
-        if not tracker_re.match(rel):
+        if not (tracker_re.match(rel) or rel in connect_secret_files):
             continue
         full = os.path.join(home, rel)
         if not is_safe_regular(full):
-            print(f"warning: skipping unsafe issue tracker token path: {rel}")
+            print(f"warning: skipping unsafe T3 Code secret path: {rel}")
             continue
         try:
             with open(full, "rb") as f:
                 payload = f.read(max_member + 1)
         except OSError:
-            print(f"warning: skipping unreadable issue tracker token: {rel}")
+            print(f"warning: skipping unreadable T3 Code secret: {rel}")
             continue
         if not payload or len(payload) > max_member:
-            print(f"warning: skipping empty/oversized issue tracker token: {rel}")
+            print(f"warning: skipping empty/oversized T3 Code secret: {rel}")
             continue
         total += len(payload)
         if total > max_total:
@@ -170,7 +197,7 @@ if os.path.isdir(caches_dir) and not os.path.islink(caches_dir):
         entries.append((rel, payload))
 
 if not entries:
-    print("No valid issue tracker tokens or authenticated ACP caches found; skipping backup (preserving prior cache/artifact).")
+    print("No valid issue tracker tokens, T3 Connect secrets, or authenticated ACP caches found; skipping backup (preserving prior cache/artifact).")
     sys.exit(2)
 
 with tarfile.open(archive, "w:gz") as tf:
@@ -253,6 +280,28 @@ max_member, max_total = int(sys.argv[3]), int(sys.argv[4])
 
 tracker_re = re.compile(r"^\.t3/userdata/secrets/issue-tracker-[A-Za-z0-9_-]+-token\.bin$")
 acp_re = re.compile(r"^\.t3/caches/acp-auth-[0-9a-f]{64}\.json$")
+connect_secret_files = {
+    ".t3/userdata/secrets/cloud-cli-desired-link.bin",
+    ".t3/userdata/secrets/cloud-cli-link-requested.bin",
+    ".t3/userdata/secrets/cloud-cli-oauth-token.bin",
+    ".t3/userdata/secrets/cloud-link-ed25519-key-pair.bin",
+    ".t3/userdata/secrets/cloud-link-ed25519-private-key.bin",
+    ".t3/userdata/secrets/cloud-link-ed25519-public-key.bin",
+    ".t3/userdata/secrets/cloud-linked-user-id.bin",
+    ".t3/userdata/secrets/cloud-relay-url.bin",
+    ".t3/userdata/secrets/cloud-relay-issuer.bin",
+    ".t3/userdata/secrets/cloud-relay-environment-credential.bin",
+    ".t3/userdata/secrets/cloud-endpoint-runtime-config.bin",
+    ".t3/userdata/secrets/cloud-endpoint-confirmed-origin.bin",
+    ".t3/userdata/secrets/cloud-mint-ed25519-public-key.bin",
+    ".t3/userdata/secrets/cloud-mint-key-manifest.bin",
+    ".t3/userdata/secrets/cloud-publish-agent-activity.bin",
+    ".t3/userdata/secrets/cloud-agent-activity-pending-removals.bin",
+    ".t3/userdata/secrets/cloud-hold-webhooks-while-offline.bin",
+    ".t3/userdata/secrets/cloud-link-revoked.bin",
+    ".t3/userdata/secrets/cloud-host-request.bin",
+    ".t3/userdata/secrets/server-signing-key.bin",
+}
 
 def valid_acp_auth(raw):
     try:
@@ -267,8 +316,8 @@ def valid_acp_auth(raw):
 def classify(name):
     if name.startswith("/") or name.startswith("./") or ".." in name.split("/"):
         return None
-    if tracker_re.match(name):
-        return "tracker"
+    if tracker_re.match(name) or name in connect_secret_files:
+        return "secret"
     if acp_re.match(name):
         return "acp"
     return None
