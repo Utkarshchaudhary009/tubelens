@@ -739,7 +739,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${OLLAMA_API_KEY:-}" ]; then
-            echo "::add-mask::$OLLAMA_API_KEY"
+            printf '::add-mask::%s\n' "$OLLAMA_API_KEY" || true
           fi
           python3 "$GITHUB_WORKSPACE/scripts/t3-lfm3-provider.py"
 

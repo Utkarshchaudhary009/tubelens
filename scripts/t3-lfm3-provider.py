@@ -112,10 +112,13 @@ def configure_opencode(base_url, model, model_ref):
     json_path = os.path.join(config_dir, "opencode.json")
     jsonc_path = os.path.join(config_dir, "opencode.jsonc")
     config_path = json_path if os.path.exists(json_path) or not os.path.exists(jsonc_path) else jsonc_path
-    try:
-        cfg = load_json(config_path)
-    except Exception as exc:
-        print(f"t3-lfm3: could not parse {config_path} ({exc}); replacing with fresh config")
+    if os.path.exists(config_path):
+        try:
+            cfg = load_json(config_path)
+        except Exception as exc:
+            print(f"::warning::t3-lfm3: could not parse {config_path} ({exc}); leaving it untouched")
+            return False
+    else:
         cfg = {}
 
     providers = cfg.get("providers")
@@ -127,7 +130,12 @@ def configure_opencode(base_url, model, model_ref):
         provider = {}
         providers["lfm3"] = provider
     provider["name"] = "LFM3 (Tailscale)"
-    provider["env"] = ["OLLAMA_API_KEY"]
+    env_vars = provider.get("env")
+    if not isinstance(env_vars, list):
+        env_vars = []
+    if "OLLAMA_API_KEY" not in env_vars:
+        env_vars.append("OLLAMA_API_KEY")
+    provider["env"] = env_vars
     provider["package"] = "@opencode/ai/providers/openai-compatible"
     settings = provider.get("settings")
     if not isinstance(settings, dict):
@@ -150,9 +158,11 @@ def configure_opencode(base_url, model, model_ref):
         "output": ["text"],
     }
     model_cfg["limit"] = {"context": 32768, "output": 4096}
-    cfg["model"] = model_ref
+    if not isinstance(cfg.get("model"), str) or not cfg["model"].strip():
+        cfg["model"] = model_ref
     write_json_atomic(config_path, cfg)
     print(f"t3-lfm3: configured OpenCode provider lfm3 ({model_ref}) in {config_path}")
+    return True
 
 
 def configure_t3_favorite(model_ref):
@@ -184,8 +194,8 @@ def main():
     base_url = (os.environ.get("OLLAMA_BASE_URL") or "https://steal-lfm3.tail19675d.ts.net/v1").strip().rstrip("/")
     model = (os.environ.get("OLLAMA_MODEL") or "lfm3-omni-2b").strip() or "lfm3-omni-2b"
     model_ref = f"lfm3/{model}"
-    configure_opencode(base_url, model, model_ref)
-    configure_t3_favorite(model_ref)
+    if configure_opencode(base_url, model, model_ref):
+        configure_t3_favorite(model_ref)
     return 0
 
 
