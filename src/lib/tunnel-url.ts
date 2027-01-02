@@ -124,28 +124,14 @@ export function tunnelBlobPath(slot: TunnelSlot): string {
 // TUNNEL_URL_RE lives in ./tunnel-cache so the cache/env layer enforces the
 // same pin the publisher validates (single definition, no drift).
 
-const TAILSCALE_URL_RE =
-  /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net(?::\d{1,5})?(?:\/.*)?$/;
-
-export function isT3Slot(slot: TunnelSlot | undefined): boolean {
-  return slot === "t3" || slot === "t3-phone" || slot === "t3-space";
-}
-
-function isAllowedTunnelUrl(url: string, slot?: TunnelSlot): boolean {
-  return (
-    TUNNEL_URL_RE.test(url) || (isT3Slot(slot) && TAILSCALE_URL_RE.test(url))
-  );
-}
-
-/** Full T3 pairing URLs: a quick-tunnel or Tailscale (`*.ts.net`) host plus
- * the `/pair#token=` fragment (the fragment is the auto-pair credential — the
- * bare tunnel root lands on manual token entry instead). /dev/t3 only redirects
- * to URLs matching this; anything else falls back to the holding page. */
+/** Full T3 pairing URLs: a quick-tunnel host plus the `/pair#token=` fragment
+ * (the fragment is the auto-pair credential — the bare tunnel root lands on
+ * manual token entry instead). /dev/t3 only redirects to URLs matching this;
+ * anything else falls back to the holding page. */
 const T3_PAIRING_URL_RE =
-  /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.trycloudflare\.com|\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.ts\.net)(?::\d{1,5})?\/pair#token=\S+$/;
+  /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.trycloudflare\.com(?::\d{1,5})?\/pair#token=\S+$/;
 
-/** True only for full `https://*.trycloudflare.com/pair#token=…` or
- * `https://<machine>.<tailnet>.ts.net/pair#token=…` URLs. */
+/** True only for full `https://*.trycloudflare.com/pair#token=…` URLs. */
 export function isT3PairingUrl(url: unknown): url is string {
   return typeof url === "string" && T3_PAIRING_URL_RE.test(url);
 }
@@ -162,13 +148,11 @@ const baseTunnelUrlBodySchema = z.object({
 
 export const tunnelUrlBodySchema = baseTunnelUrlBodySchema.superRefine(
   (data, ctx) => {
-    if (!isAllowedTunnelUrl(data.url, data.name)) {
+    if (!TUNNEL_URL_RE.test(data.url)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["url"],
-        message: isT3Slot(data.name)
-          ? "url must be an https://*.trycloudflare.com or https://<machine>.<tailnet>.ts.net URL."
-          : "url must be an https://*.trycloudflare.com URL.",
+        message: "url must be an https://*.trycloudflare.com URL.",
       });
     }
   },
@@ -189,10 +173,10 @@ const storedTunnelSchema = z.object({
 /** Lenient read-back: valid records pass through, anything else is "none". */
 export function parseStoredTunnel(
   json: unknown,
-  slot?: TunnelSlot,
+  _slot?: TunnelSlot,
 ): TunnelRecord | null {
   const parsed = storedTunnelSchema.safeParse(json);
-  if (!parsed.success || !isAllowedTunnelUrl(parsed.data.url, slot)) {
+  if (!parsed.success || !TUNNEL_URL_RE.test(parsed.data.url)) {
     return null;
   }
   return {
@@ -357,9 +341,7 @@ export async function handleTunnelWrite(req: NextRequest, deps: TunnelDeps) {
     return errorResponse(requestId, {
       code: isUrl ? "invalid_tunnel_url" : "invalid_body",
       message: first?.message ?? "Request body is invalid.",
-      hint: isT3Slot(slot.slot)
-        ? 'Send JSON like {"name": "t3", "url": "https://<name>.trycloudflare.com" (or "https://<machine>.<tailnet>.ts.net"), "runId": "123"}.'
-        : 'Send JSON like {"name": "t3", "url": "https://<name>.trycloudflare.com", "runId": "123"} — url must be an https quick-tunnel URL.',
+      hint: 'Send JSON like {"name": "t3", "url": "https://<name>.trycloudflare.com", "runId": "123"} — url must be an https quick-tunnel URL.',
       status: 400,
     });
   }

@@ -348,7 +348,7 @@ do_restore() {
     fi
     rm -rf "$dl_dir"
   done
-  log "no usable $ARTIFACT_NAME backup found (legacy t3-work cache fallback may still apply)"
+  log "no usable $ARTIFACT_NAME backup found"
   return 0
 }
 
