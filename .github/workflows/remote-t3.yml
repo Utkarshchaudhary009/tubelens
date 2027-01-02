@@ -12,8 +12,8 @@
 #     sqlite, *-wal/-shm, or logs in cache/artifact; never use BLOB_READ_WRITE_TOKEN here.
 #   - Stop loop: Disable the workflow first, then cancel (cancel alone self-chains).
 #   - Persistence: compressed sqlite (zstd, legacy-compatible) + worktrees (never pushed to
-#     origin; T3 storageCleanup owns lifecycle) + auth/config/browser bundles;
-#     t3-storage-prune.sh keeps newest 2 generations per stream+branch.
+#     origin; T3 storageCleanup owns lifecycle) + ~/.t3 extras (7d TTL) + /tmp (5d TTL) +
+#     auth/config/browser bundles; t3-storage-prune.sh keeps newest 2 generations per stream+branch.
 #   - Legacy state.sqlite is deleted on restore so a missing V2 backup starts clean.
 name: remote-t3
 
@@ -120,7 +120,7 @@ jobs:
             npm install --global t3@latest
             RC=$?
             if [ "$RC" -eq 0 ]; then
-              npm install --global @monid-ai/cli || echo "::warning::@monid-ai/cli install failed (fail-open)."
+              npm install --global @monid-ai/cli@latest || echo "::warning::@monid-ai/cli install failed (fail-open)."
             fi
             exit "$RC"
           ) > "$TMP/npm.log" 2>&1 &
@@ -225,6 +225,117 @@ jobs:
             echo "::warning::Blood install failed; continuing without blood (fail-open)."
           fi
           rm -rf "$TMP" || true
+
+      - name: Install latest custom CLIs (pinterest-blood, yt-blood, antra, uilab) (fail-open)
+        if: steps.handoff_guard.outputs.yield != '1'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          mkdir -p "$HOME/.local/bin" || true
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          TMP="$(mktemp -d /tmp/t3-custom-clis-XXXXXX)"
+          trap 'rm -rf "$TMP"' EXIT
+
+          verify_sha256() {
+            local sums="$1" file="$2" dir="$3" line
+            line="$(awk -v f="$file" 'NF == 2 && length($1) == 64 && $2 == f { print; n++ } END { if (n != 1) exit 1 }' "$sums")" || return 1
+            (cd "$dir" && printf '%s\n' "$line" | sha256sum -c --status)
+          }
+
+          install_bin() {
+            local src="$1" name="$2"
+            local dest="$HOME/.local/bin/$name"
+            cp -f "$src" "$dest.tmp.$$" && chmod 755 "$dest.tmp.$$" && mv -f "$dest.tmp.$$" "$dest"
+          }
+
+          install_gh_tar_or_blood() {
+            local repo="$1" bin="$2" archive="$3" entry="$4"
+            local base="https://github.com/Utkarshchaudhary009/${repo}/releases/latest/download"
+            local sub="$TMP/$repo"
+            mkdir -p "$sub"
+            if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "${base}/${archive}" -o "$sub/${archive}" 2>/dev/null \
+              && curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 "${base}/SHA256SUMS.txt" -o "$sub/SHA256SUMS.txt" 2>/dev/null \
+              && verify_sha256 "$sub/SHA256SUMS.txt" "$archive" "$sub" \
+              && tar -C "$sub" -xzf "$sub/${archive}"; then
+              local found
+              found="$(find "$sub" -type f -name "$bin" -print -quit)"
+              if [ -n "$found" ] && install_bin "$found" "$bin"; then
+                echo "cli: installed $bin from $repo latest release"
+                "$HOME/.local/bin/$bin" --version 2>&1 | head -n 1 || true
+                return 0
+              fi
+            fi
+            if ! command -v blood >/dev/null 2>&1; then
+              echo "::warning::${repo}: no usable release and blood missing (fail-open)."
+              return 1
+            fi
+            rm -rf "$sub/src"
+            if git clone --depth 1 "https://github.com/Utkarshchaudhary009/${repo}.git" "$sub/src" \
+              && (cd "$sub/src" && blood build "$entry" -o "$sub/$bin") \
+              && install_bin "$sub/$bin" "$bin"; then
+              echo "cli: built latest $bin from $repo HEAD"
+              "$HOME/.local/bin/$bin" --version 2>&1 | head -n 1 || true
+              return 0
+            fi
+            echo "::warning::Failed to install $bin from $repo (fail-open)."
+            return 1
+          }
+
+          install_antra() {
+            local base="https://github.com/Utkarshchaudhary009/antra-blood/releases/latest/download"
+            local sub="$TMP/antra-blood"
+            mkdir -p "$sub"
+            if curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 "${base}/SHA256SUMS.txt" -o "$sub/SHA256SUMS.txt" 2>/dev/null; then
+              local asset
+              asset="$(awk 'NF == 2 && length($1) == 64 && $2 ~ /^antra-[^/]+-linux-x86_64$/ { print $2; exit }' "$sub/SHA256SUMS.txt")"
+              if [ -n "$asset" ] \
+                && curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "${base}/${asset}" -o "$sub/${asset}" 2>/dev/null \
+                && verify_sha256 "$sub/SHA256SUMS.txt" "$asset" "$sub" \
+                && install_bin "$sub/$asset" "antra"; then
+                echo "cli: installed antra from antra-blood latest release ($asset)"
+                "$HOME/.local/bin/antra" --version 2>&1 | head -n 1 || true
+                return 0
+              fi
+            fi
+            if ! command -v blood >/dev/null 2>&1; then
+              echo "::warning::antra-blood: no usable release and blood missing (fail-open)."
+              return 1
+            fi
+            rm -rf "$sub/src"
+            if git clone --depth 1 https://github.com/Utkarshchaudhary009/antra-blood.git "$sub/src" \
+              && (cd "$sub/src" && blood pkg fetch && blood build --release -o "$sub/antra") \
+              && install_bin "$sub/antra" "antra"; then
+              echo "cli: built latest antra from antra-blood HEAD"
+              "$HOME/.local/bin/antra" --version 2>&1 | head -n 1 || true
+              return 0
+            fi
+            echo "::warning::Failed to install antra from antra-blood (fail-open)."
+            return 1
+          }
+
+          install_uilab() {
+            local base="https://github.com/Utkarshchaudhary009/ui-lab/releases/latest/download"
+            local sub="$TMP/ui-lab"
+            mkdir -p "$sub"
+            if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "${base}/uilab-linux-x64" -o "$sub/uilab-linux-x64" 2>/dev/null \
+              && curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 "${base}/uilab-linux-x64.sha256" -o "$sub/uilab-linux-x64.sha256" 2>/dev/null \
+              && verify_sha256 "$sub/uilab-linux-x64.sha256" "uilab-linux-x64" "$sub" \
+              && install_bin "$sub/uilab-linux-x64" "uilab"; then
+              echo "cli: installed uilab from ui-lab latest release"
+              "$HOME/.local/bin/uilab" --version 2>&1 | head -n 1 || true
+              return 0
+            fi
+            echo "::warning::Failed to install uilab from ui-lab (fail-open)."
+            return 1
+          }
+
+          install_gh_tar_or_blood "pinterest-blood" "pinterest-blood" "pinterest-blood-linux-x86_64.tar.gz" "app.main" || true
+          install_gh_tar_or_blood "yt-blood" "yt-blood" "yt-blood-linux-x86_64.tar.gz" "app.main" || true
+          install_antra || true
+          install_uilab || true
+          exit 0
 
       - name: Install and authenticate Steal CLI (fail-open)
         if: steps.handoff_guard.outputs.yield != '1'
@@ -712,6 +823,44 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash "$GITHUB_WORKSPACE/scripts/t3-worktrees-enc.sh" restore
 
+      - name: Restore encrypted ~/.t3 extras (cache)
+        if: steps.handoff_guard.outputs.yield != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.t3-dot-t3-restore
+          key: t3-dot-t3-${{ github.run_number }}
+          restore-keys: |
+            t3-dot-t3-
+
+      - name: Restore encrypted ~/.t3 extras (7d retention)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          T3_HOME_MAX_AGE_DAYS: "7"
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-dot-t3-enc.sh" restore
+
+      - name: Restore encrypted /tmp (cache)
+        if: steps.handoff_guard.outputs.yield != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.t3-tmp-restore
+          key: t3-tmp-${{ github.run_number }}
+          restore-keys: |
+            t3-tmp-
+
+      - name: Restore encrypted /tmp (5d retention)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          T3_TMP_MAX_AGE_DAYS: "5"
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-tmp-enc.sh" restore
+
       - name: Configure LFM3 provider for OpenCode and T3 Code
         if: steps.handoff_guard.outputs.yield != '1'
         env:
@@ -792,7 +941,7 @@ jobs:
         env:
           BROWSER_RELAY_TOKEN: ${{ secrets.BROWSER_RELAY_TOKEN }}
           TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
-          MY_BROWSER_REF: 2d27904da5c8a662613f61355fc591737449d636
+          MY_BROWSER_REF: main
         run: |
           set -uo pipefail
           if [ -z "${BROWSER_RELAY_TOKEN:-}" ]; then
@@ -979,7 +1128,7 @@ jobs:
         run: |
           git add -N . || true
           # Exclude workflow-managed files so `git apply` succeeds on next restore.
-          git diff -- . ':!work.patch' ':!state.json' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!statev2.sqlite.*.enc' ':!.sqlite-restore' ':!.worktrees-restore' ':!t3-worktrees.tar.*.enc' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' > "$GITHUB_WORKSPACE/work.patch" || true
+          git diff -- . ':!work.patch' ':!state.json' ':!pybook-url.txt' ':!t3-runtime.json' ':!server-runtime.json' ':!settings.json' ':!caches/opencode.json' ':!t3-state.tar.enc' ':!.t3-state-restore' ':!statev2.sqlite.enc' ':!statev2.sqlite.*.enc' ':!.sqlite-restore' ':!.worktrees-restore' ':!t3-worktrees.tar.*.enc' ':!antigravity-auth.tar.enc' ':!.antigravity-restore' ':!codex-auth.tar.enc' ':!.codex-restore' ':!qoder-auth.tar.enc' ':!.qoder-restore' ':!t3code-auth.tar.enc' ':!.t3code-restore' ':!browser-profiles.tar.enc' ':!.browser-profiles-restore' ':!.t3-projects' ':!global-opencode.tar.enc' ':!.global-opencode-restore' ':!.t3-dot-t3-restore' ':!t3-dot-t3.tar.*.enc' ':!.t3-tmp-restore' ':!t3-tmp.tar.*.enc' > "$GITHUB_WORKSPACE/work.patch" || true
           wc -c "$GITHUB_WORKSPACE/work.patch"
           ENVIRONMENT_ID="$(cat ~/.t3/userdata/environment-id 2>/dev/null || true)"
           if [ -z "$ENVIRONMENT_ID" ] && [ -s "$GITHUB_WORKSPACE/t3-runtime.json" ]; then
@@ -1277,6 +1426,56 @@ jobs:
         with:
           path: ${{ github.workspace }}/.browser-profiles-restore/browser-profiles.tar.enc
           key: t3-browser-${{ github.run_number }}
+
+      - name: Save encrypted ~/.t3 extras (7d retention)
+        id: dot_t3_enc
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          T3_HOME_MAX_AGE_DAYS: "7"
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-dot-t3-enc.sh" backup
+
+      - name: Upload encrypted ~/.t3 extras (private)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.dot_t3_enc.outputs.have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-dot-t3-enc
+          path: ${{ steps.dot_t3_enc.outputs.artifact_path }}
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted ~/.t3 extras to cache
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.dot_t3_enc.outputs.have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.t3-dot-t3-restore
+          key: t3-dot-t3-${{ github.run_number }}
+
+      - name: Save encrypted /tmp (5d retention)
+        id: tmp_enc
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1'
+        continue-on-error: true
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          T3_TMP_MAX_AGE_DAYS: "5"
+        run: bash "$GITHUB_WORKSPACE/scripts/t3-tmp-enc.sh" backup
+
+      - name: Upload encrypted /tmp (private)
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.tmp_enc.outputs.have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-tmp-enc
+          path: ${{ steps.tmp_enc.outputs.artifact_path }}
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Save encrypted /tmp to cache
+        if: always() && steps.handoff_guard.outputs.yield != '1' && (steps.handoff_guard.outputs.predecessor_id == '' || steps.wait_predecessor.outcome == 'success') && steps.wait_predecessor.outputs.aborted != '1' && steps.tmp_enc.outputs.have == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.t3-tmp-restore
+          key: t3-tmp-${{ github.run_number }}
 
       # Safe when OTHER_LIVE <= 1 because KEEP_GENERATIONS=2 preserves prior + just-saved.
       - name: Prune superseded T3 caches and artifacts

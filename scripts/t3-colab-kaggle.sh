@@ -37,6 +37,8 @@ for pair in "google-colab-cli:colab" "kaggle:kaggle"; do
   cmd="${pair##*:}"
   if [ -z "$PIPX_BIN" ] || [ ! -x "$PIPX_BIN/$cmd" ]; then
     pipx install "$pkg" >/dev/null 2>&1 || echo "::warning::pipx install $pkg failed (fail-open)."
+  else
+    pipx upgrade "$pkg" >/dev/null 2>&1 || echo "::warning::pipx upgrade $pkg failed (fail-open)."
   fi
 done
 PIPX_BIN="$(pipx environment --value PIPX_BIN_DIR 2>/dev/null || true)"

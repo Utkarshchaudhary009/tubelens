@@ -53,7 +53,7 @@ DELETE_CACHE_IDS="$(printf '%s\n' "$CACHE_TSV" | KEEP="$KEEP" python3 -c '
 import os, sys
 
 keep = int(os.environ["KEEP"])
-streams = ("t3-sqlite", "t3-worktrees", "t3-browser", "t3-global", "t3-state-enc", "t3-antigravity", "t3-codex", "t3-qoder", "t3-t3code")
+streams = ("t3-sqlite", "t3-worktrees", "t3-browser", "t3-global", "t3-state-enc", "t3-dot-t3", "t3-tmp", "t3-antigravity", "t3-codex", "t3-qoder", "t3-t3code")
 
 def stream_for(key):
     for prefix in streams:
